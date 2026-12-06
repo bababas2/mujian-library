@@ -197,8 +197,14 @@ function parseWeibo(url) {
   const oidMatch = pathname.match(/\/tv\/(?:show|v)\/([^/?#]+)/i);
   const oid = oidMatch ? oidMatch[1] : url.searchParams.get('fid');
   if (oid && /^\d+:[\w-]+$/.test(oid)) return { kind: 'oid', oid };
-  const midMatch = pathname.match(/\/(?:detail|status)\/(\d+)/i);
-  if (midMatch) return { kind: 'mid', mid: midMatch[1] };
+  const idMatch = pathname.match(/\/(?:detail|status)\/([0-9A-Za-z]+)/i);
+  if (idMatch) {
+    const value = idMatch[1];
+    if (/^\d+$/.test(value)) return { kind: 'mid', mid: value };
+    const converted = weiboBidToMid(value);
+    if (converted) return { kind: 'mid', mid: converted };
+    return null;
+  }
   const parts = pathname.split('/').filter(Boolean);
   if (parts.length === 2 && /^\d+$/.test(parts[0]) && /^[0-9A-Za-z]{4,22}$/.test(parts[1])) {
     const converted = weiboBidToMid(parts[1]);
