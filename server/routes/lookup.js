@@ -1,5 +1,7 @@
 import express from 'express';
 import { HttpError, optionalUrl } from '../auth.js';
+import { config } from '../config.js';
+import { signStreamUrl } from '../stream.js';
 
 const router = express.Router();
 
@@ -64,6 +66,68 @@ async function resolveShortLink(start) {
   return null;
 }
 
+/* --------------------------- B 站真实流（需 Cookie） --------------------------- */
+
+const streamCache = new Map();
+const STREAM_CACHE_TTL = 5 * 60 * 1000;
+const BILIBILI_REFERER = 'https://www.bilibili.com/';
+
+function readStreamCache(key) {
+  const hit = streamCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > STREAM_CACHE_TTL) {
+    streamCache.delete(key);
+    return null;
+  }
+  return hit.payload;
+}
+
+function writeStreamCache(key, payload) {
+  if (streamCache.size >= 100) {
+    const oldest = streamCache.keys().next().value;
+    if (oldest !== undefined) streamCache.delete(oldest);
+  }
+  streamCache.set(key, { at: Date.now(), payload });
+}
+
+async function resolveBilibiliStream(parsed, qn) {
+  const base = config.bilibiliApiBase.replace(/\/+$/, '');
+  const query = parsed.bvid ? `bvid=${parsed.bvid}` : `aid=${parsed.aid}`;
+  const cookie = config.bilibiliCookie;
+  const view = await fetchJson(`${base}/x/web-interface/view?${query}`, { referer: BILIBILI_REFERER, cookie });
+  const pages = view.ok ? view.data?.data?.pages : null;
+  if (!Array.isArray(pages) || pages.length === 0) {
+    return { error: view.data?.message || '无法读取 B 站视频信息' };
+  }
+  const page = pages[Math.min(parsed.page, pages.length) - 1];
+  const cid = page?.cid;
+  if (!cid) return { error: '无法读取这个分 P 的信息' };
+  const requested = Number.isInteger(qn) && qn > 0 ? qn : 80;
+  const play = await fetchJson(
+    `${base}/x/player/playurl?${query}&cid=${cid}&qn=${requested}&fnval=1&platform=html5&high_quality=1`,
+    { referer: BILIBILI_REFERER, cookie },
+  );
+  const data = play.ok ? play.data?.data : null;
+  const durl = Array.isArray(data?.durl) ? data.durl[0] : null;
+  if (!durl?.url) {
+    return { error: play.data?.message || 'B 站没有返回可播放地址（Cookie 可能已失效）' };
+  }
+  const descriptions = Array.isArray(data.accept_description) ? data.accept_description : [];
+  const qualities = (Array.isArray(data.accept_quality) ? data.accept_quality : [])
+    .map((value, index) => ({ qn: Number(value), label: String(descriptions[index] || `${value}P`) }))
+    .filter((item) => Number.isInteger(item.qn) && item.qn > 0);
+  const timelength = Number(data.timelength);
+  const durationSeconds = timelength > 0 ? timelength / 1000 : Number(page.duration) || 0;
+  return {
+    streamUrl: `/api/proxy/stream?token=${encodeURIComponent(signStreamUrl(durl.url))}`,
+    currentQn: Number(data.quality) || requested,
+    qualities,
+    durationSeconds: durationSeconds > 0 ? durationSeconds : null,
+    videoTitle: String(view.data?.data?.title || '').trim(),
+    posterUrl: String(view.data?.data?.pic || '').trim(),
+  };
+}
+
 router.get('/bilibili', async (req, res) => {
   const message = '链接不是可站内播放的 B 站视频';
   let url = parseInputUrl(req.query.url, message);
@@ -75,7 +139,25 @@ router.get('/bilibili', async (req, res) => {
   }
   const parsed = parseBilibili(url);
   if (!parsed) throw new HttpError(400, message);
-  res.json(parsed);
+  if (parsed.supported === false) return res.json({ ...parsed, mode: 'embed', streamError: null });
+  if (!config.bilibiliCookie) {
+    return res.json({ ...parsed, mode: 'embed', streamError: '未配置 B 站 Cookie，清晰度受限' });
+  }
+  const requested = Number(req.query.qn);
+  const wanted = Number.isInteger(requested) && requested > 0 ? requested : 80;
+  const cacheKey = `${parsed.bvid || `av${parsed.aid}`}:${parsed.page}:${wanted}`;
+  const cached = readStreamCache(cacheKey);
+  if (cached) return res.json({ ...parsed, mode: 'stream', ...cached });
+  const stream = await resolveBilibiliStream(parsed, wanted);
+  if (stream.streamUrl) {
+    writeStreamCache(cacheKey, stream);
+    return res.json({ ...parsed, mode: 'stream', ...stream });
+  }
+  res.json({ ...parsed, mode: 'embed', streamError: stream.error });
+});
+
+router.get('/status', (_req, res) => {
+  res.json({ bilibiliCookie: Boolean(config.bilibiliCookie) });
 });
 
 /* -------------------------------- 豆瓣识别 -------------------------------- */
@@ -103,13 +185,14 @@ function writeCache(id, payload) {
   doubanCache.set(id, { at: Date.now(), payload });
 }
 
-async function fetchJson(url, { referer } = {}) {
+async function fetchJson(url, { referer, cookie } = {}) {
   try {
     const response = await fetch(url, {
       headers: {
         'User-Agent': BROWSER_UA,
         Accept: 'application/json, text/plain, */*',
         ...(referer ? { Referer: referer } : {}),
+        ...(cookie ? { Cookie: cookie } : {}),
       },
       signal: AbortSignal.timeout(8000),
     });

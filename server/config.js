@@ -10,6 +10,7 @@ try {
 }
 
 const dataDir = path.resolve(root, process.env.DATA_DIR || 'data');
+const listEnv = (value) => String(value || '').split(',').map((item) => item.trim()).filter(Boolean);
 const developmentSecret = 'local-development-session-secret-change-me';
 const sessionSecret = process.env.SESSION_SECRET || developmentSecret;
 const isProduction = process.env.NODE_ENV === 'production';
@@ -39,4 +40,9 @@ export const config = {
   cookieSecure: process.env.COOKIE_SECURE === 'true',
   sessionDays: 30,
   maxSubtitleSize: 20 * 1024 * 1024,
+  // B 站登录 Cookie（SESSDATA 值或整段 Cookie）。配置后 B 站来源改用真实流播放并可切换清晰度。
+  bilibiliCookie: (process.env.BILIBILI_COOKIE || '').trim(),
+  bilibiliApiBase: (process.env.BILIBILI_API_BASE || 'https://api.bilibili.com').trim(),
+  // 额外允许代理的流媒体域名（逗号分隔），默认只允许 B 站视频 CDN。
+  streamProxyAllowHosts: listEnv(process.env.STREAM_PROXY_ALLOW_HOSTS),
 };

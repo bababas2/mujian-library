@@ -38,6 +38,10 @@ export default function PlayerPage() {
   const [embed, setEmbed] = useState(null);
   const [embedError, setEmbedError] = useState('');
   const [manualMinutes, setManualMinutes] = useState('');
+  const [stream, setStream] = useState(null);
+  const [qualityQn, setQualityQn] = useState(null);
+  const [embedNote, setEmbedNote] = useState('');
+  const seekOnLoadRef = useRef(0);
 
   const rememberPosition = useCallback(() => {
     const video = videoRef.current;
@@ -49,7 +53,8 @@ export default function PlayerPage() {
 
   const flushProgress = useCallback(() => {
     const current = playbackRef.current;
-    if (!current?.episode || !current.source || current.source.platform !== 'direct') return;
+    if (!current?.episode || !current.source) return;
+    if (current.source.platform !== 'direct' && !current.stream) return;
     if (!Number.isFinite(current.position) || current.position <= 0) return;
     const payload = JSON.stringify({
       positionSeconds: current.position,
@@ -126,8 +131,8 @@ export default function PlayerPage() {
   const subtitle = data?.subtitles.find((item) => String(item.id) === String(subtitleId));
 
   useEffect(() => {
-    playbackRef.current = { ...playbackRef.current, episode, source, subtitle };
-  }, [episode, source, subtitle]);
+    playbackRef.current = { ...playbackRef.current, episode, source, subtitle, stream: Boolean(stream) };
+  }, [episode, source, subtitle, stream]);
 
   useEffect(() => {
     if (!episode || !source || source.platform === 'direct') return;
@@ -144,7 +149,8 @@ export default function PlayerPage() {
   const saveProgress = useCallback(async (final = false) => {
     const video = videoRef.current;
     const current = playbackRef.current;
-    if (!video || !current?.episode || !current.source || current.source.platform !== 'direct') return;
+    if (!video || !current?.episode || !current.source) return;
+    if (current.source.platform !== 'direct' && !current.stream) return;
     if (!Number.isFinite(video.currentTime) || video.currentTime <= 0) return;
     const now = Date.now();
     if (!final && now - lastSaved.current < 8000) return;
@@ -173,20 +179,47 @@ export default function PlayerPage() {
 
   useEffect(() => {
     resumedRef.current = false;
+    seekOnLoadRef.current = 0;
+    lastSaved.current = 0;
     setPlayerError('');
     setMode('embed');
     setEmbed(null);
     setEmbedError('');
+    setEmbedNote('');
+    setStream(null);
+    setQualityQn(null);
     setManualMinutes('');
+  }, [sourceId]);
+
+  useEffect(() => {
     if (!source) return undefined;
     let cancelled = false;
     async function prepare() {
       if (source.platform === 'bilibili') {
         try {
-          const result = await api(`/lookup/bilibili?url=${encodeURIComponent(source.url)}`);
+          const query = qualityQn ? `&qn=${qualityQn}` : '';
+          const result = await api(`/lookup/bilibili?url=${encodeURIComponent(source.url)}${query}`);
           if (cancelled) return;
-          if (result.supported) setEmbed({ kind: 'bilibili', src: result.embedUrl, canonicalUrl: result.canonicalUrl });
-          else setEmbedError('这个 B 站链接（番剧等）暂不支持站内内嵌，请前往原平台观看。');
+          if (result.supported === false) {
+            setEmbedError('这个 B 站链接（番剧等）暂不支持站内播放，请前往原平台观看。');
+            return;
+          }
+          if (result.mode === 'stream' && result.streamUrl) {
+            setStream({
+              src: result.streamUrl,
+              qualities: result.qualities || [],
+              currentQn: result.currentQn,
+              durationSeconds: result.durationSeconds,
+              videoTitle: result.videoTitle,
+              posterUrl: result.posterUrl,
+            });
+            setEmbed(null);
+            setEmbedNote('');
+            return;
+          }
+          setStream(null);
+          setEmbed({ kind: 'bilibili', src: result.embedUrl, canonicalUrl: result.canonicalUrl });
+          setEmbedNote(result.streamError || '');
         } catch (err) {
           if (!cancelled) setEmbedError(err.message);
         }
@@ -202,7 +235,7 @@ export default function PlayerPage() {
     }
     prepare();
     return () => { cancelled = true; };
-  }, [sourceId, source, parsers, parserId]);
+  }, [source, parsers, parserId, qualityQn]);
 
   function changeSource(nextSourceId) {
     if (String(nextSourceId) === String(sourceId)) return;
@@ -214,7 +247,15 @@ export default function PlayerPage() {
 
   function onLoadedMetadata() {
     const video = videoRef.current;
-    if (!video || resumedRef.current || !episode) return;
+    if (!video || !episode) return;
+    if (seekOnLoadRef.current > 0) {
+      const target = seekOnLoadRef.current;
+      seekOnLoadRef.current = 0;
+      resumedRef.current = true;
+      video.currentTime = target;
+      return;
+    }
+    if (resumedRef.current) return;
     resumedRef.current = true;
     const position = episode.progress.positionSeconds;
     if (position > 5 && (!episode.progress.durationSeconds || position < episode.progress.durationSeconds * 0.95)) {
@@ -279,6 +320,14 @@ export default function PlayerPage() {
     localStorage.setItem('screening.parserId', String(nextId));
   }
 
+  function changeQuality(nextQn) {
+    const video = videoRef.current;
+    seekOnLoadRef.current = Number.isFinite(video?.currentTime) ? video.currentTime : 0;
+    resumedRef.current = false;
+    lastSaved.current = 0;
+    setQualityQn(Number(nextQn));
+  }
+
   function changeSpeed(value) {
     const rate = Number(value);
     setSpeed(rate);
@@ -297,18 +346,20 @@ export default function PlayerPage() {
       <div className="player-layout">
         <div className="player-main">
           <div className="video-shell">
-            {source?.platform === 'direct' ? (
+            {source?.platform === 'direct' || (stream && source?.platform === 'bilibili') ? (
               <video
-                key={source.id}
+                key={`${source.id}:${stream ? stream.currentQn : 'direct'}`}
                 ref={videoRef}
-                src={source.url}
+                src={stream && source.platform !== 'direct' ? stream.src : source.url}
                 controls
                 playsInline
                 onLoadedMetadata={onLoadedMetadata}
                 onTimeUpdate={onTimeUpdate}
                 onPause={() => { rememberPosition(); saveProgress(true); }}
                 onEnded={markWatched}
-                onError={() => setPlayerError('无法加载这个直链。可能是地址失效、跨域限制、需要登录，或视频编码不受浏览器支持。请尝试其他来源或在外部播放器中打开。')}
+                onError={() => setPlayerError(stream
+                  ? 'B 站视频流加载失败：可能是 Cookie 已失效、地址过期或网络受限。可稍后重试，或改用原平台观看。'
+                  : '无法加载这个直链。可能是地址失效、跨域限制、需要登录，或视频编码不受浏览器支持。请尝试其他来源或在外部播放器中打开。')}
               >
                 {subtitle && <track key={subtitle.id} kind="subtitles" src={`/api/subtitles/${subtitle.id}/vtt`} srcLang={subtitle.language} label={`${subtitle.groupName || '字幕'} ${subtitle.variant === 'traditional' ? '繁体' : ''}`} default />}
                 你的浏览器不支持 HTML5 视频播放。
@@ -334,7 +385,7 @@ export default function PlayerPage() {
             {playerError && <div className="player-error"><Unlink2 size={18} /><p>{playerError}</p><a href={source.url} target="_blank" rel="noreferrer" className="button button-secondary button-small">外部打开</a><button className="icon-button subtle" onClick={() => setPlayerError('')}>×</button></div>}
           </div>
 
-          {source && source.platform !== 'direct' && (
+          {source && source.platform !== 'direct' && !stream && (
             <div className="embed-toolbar">
               <div className="segmented-control">
                 <button className={mode === 'embed' ? 'active' : ''} onClick={() => setMode('embed')} disabled={!embed}>站内观看</button>
@@ -351,12 +402,17 @@ export default function PlayerPage() {
               {mode === 'embed' && embed && (
                 <span className="muted">
                   {embed.kind === 'bilibili' ? 'B 站官方内嵌播放器' : `第三方解析接口「${embed.parserName}」`}，无法自动读取播放进度，可手动记录。
+                  {embedNote && `（${embedNote}）`}
                 </span>
               )}
             </div>
           )}
 
-          {source && source.platform !== 'direct' && (
+          {stream && source?.platform === 'bilibili' && (
+            <p className="subtitle-support-note">B 站真实流播放：已使用本机配置的 Cookie，可切换清晰度，进度自动保存。</p>
+          )}
+
+          {source && source.platform !== 'direct' && !stream && (
             <form className="manual-progress" onSubmit={submitManualMinutes}>
               <span>手动记录进度</span>
               <input type="number" min="0" step="1" value={manualMinutes} onChange={(e) => setManualMinutes(e.target.value)} placeholder="分钟" aria-label="看到第几分钟" />
@@ -375,11 +431,14 @@ export default function PlayerPage() {
           <div className="player-controls-panel">
             <label><span>片源</span><select value={sourceId} onChange={(e) => changeSource(e.target.value)}>{data.sources.map((item) => <option key={item.id} value={item.id}>{PLATFORM_LABELS[item.platform]} · {item.quality || item.groupName || `来源 #${item.id}`}</option>)}</select></label>
             <label><span>字幕</span><select value={subtitleId} onChange={(e) => setSubtitleId(e.target.value)} disabled={!playableSubtitles.length}><option value="">不加载字幕</option>{playableSubtitles.map((item) => <option key={item.id} value={item.id}>{item.groupName || '字幕'} · {item.variant === 'traditional' ? '繁体' : '简体'} · {item.format.toUpperCase()}</option>)}</select></label>
-            <label><span>倍速</span><select value={speed} onChange={(e) => changeSpeed(e.target.value)} disabled={source?.platform !== 'direct'}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
+            {stream && stream.qualities.length > 0 && (
+              <label><span>清晰度</span><select value={String(stream.currentQn)} onChange={(e) => changeQuality(e.target.value)}>{stream.qualities.map((item) => <option key={item.qn} value={String(item.qn)}>{item.label}</option>)}</select></label>
+            )}
+            <label><span>倍速</span><select value={speed} onChange={(e) => changeSpeed(e.target.value)} disabled={source?.platform !== 'direct' && !stream}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
             {source && <a href={source.url} target="_blank" rel="noreferrer" className="button button-ghost"><ExternalLink size={16} />外部打开</a>}
           </div>
           {subtitle && <p className="subtitle-support-note"><Captions size={15} />正在使用 {subtitle.groupName || '未标注字幕组'} 的 {subtitle.format.toUpperCase()} 字幕。若时间轴不同，请在详情页切换适用版本；ASS 特效字幕请下载后使用本地播放器。</p>}
-          {source && source.platform !== 'direct' && mode === 'embed' && embed && (
+          {source && source.platform !== 'direct' && !stream && mode === 'embed' && embed && (
             <p className="subtitle-support-note">
               <Captions size={15} />站内内嵌播放无法叠加本站字幕。
               {subtitle && !subtitle.isEmbedded && subtitle.fileName && (

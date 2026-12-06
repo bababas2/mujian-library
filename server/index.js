@@ -12,6 +12,7 @@ import progressRoutes from './routes/progress.js';
 import libraryRoutes from './routes/library.js';
 import parserRoutes from './routes/parsers.js';
 import lookupRoutes from './routes/lookup.js';
+import proxyRoutes from './routes/proxy.js';
 
 const app = express();
 app.disable('x-powered-by');
@@ -58,6 +59,7 @@ app.use('/api/progress', progressRoutes);
 app.use('/api/library', libraryRoutes);
 app.use('/api/parsers', parserRoutes);
 app.use('/api/lookup', lookupRoutes);
+app.use('/api/proxy', proxyRoutes);
 
 app.use('/api', (_req, _res, next) => next(new HttpError(404, '接口不存在')));
 
