@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Copy, Database, Download, Link2, ShieldCheck, UserCheck, UserMinus, UserPlus, Users,
+  Copy, Database, Download, Link2, Pencil, Plus, ShieldCheck, Trash2, UserCheck, UserMinus, UserPlus, Users,
 } from 'lucide-react';
 import { api, copyText, downloadFile } from '../lib/api.js';
 import { useAuth } from '../context/AuthContext.jsx';
@@ -25,15 +25,22 @@ export default function AdminPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [userAction, setUserAction] = useState(null);
+  const [parsers, setParsers] = useState([]);
+  const [parserModal, setParserModal] = useState({ open: false, parser: null });
+  const [parserForm, setParserForm] = useState({ name: '', urlTemplate: '', sortOrder: 0, enabled: true, note: '' });
+  const [parserError, setParserError] = useState('');
+  const [parserSaving, setParserSaving] = useState(false);
+  const [parserDelete, setParserDelete] = useState(null);
 
   const load = useCallback(async () => {
     try {
-      const [userData, inviteData, activityData] = await Promise.all([
-        api('/auth/users'), api('/auth/invites'), api('/library/activity'),
+      const [userData, inviteData, activityData, parserData] = await Promise.all([
+        api('/auth/users'), api('/auth/invites'), api('/library/activity'), api('/parsers?all=1'),
       ]);
       setUsers(userData.users);
       setInvites(inviteData.invites);
       setActivities(activityData.activities);
+      setParsers(parserData.parsers);
     } catch (err) { toast(err.message, 'error'); } finally { setLoading(false); }
   }, [toast]);
 
@@ -64,6 +71,41 @@ export default function AdminPage() {
       else await downloadFile('/library/export', `screening-room-full-${new Date().toISOString().slice(0, 10)}.json`);
       toast('备份已开始下载');
     } catch (err) { toast(err.message, 'error'); }
+  }
+
+  function openParserModal(parser) {
+    setParserError('');
+    setParserForm(parser
+      ? { name: parser.name, urlTemplate: parser.urlTemplate, sortOrder: parser.sortOrder, enabled: parser.enabled, note: parser.note }
+      : { name: '', urlTemplate: '', sortOrder: 0, enabled: true, note: '' });
+    setParserModal({ open: true, parser });
+  }
+
+  async function saveParser(event) {
+    event.preventDefault();
+    setParserSaving(true);
+    setParserError('');
+    try {
+      const body = {
+        name: parserForm.name,
+        urlTemplate: parserForm.urlTemplate,
+        sortOrder: Number(parserForm.sortOrder) || 0,
+        enabled: parserForm.enabled,
+        note: parserForm.note,
+      };
+      if (parserModal.parser) await api(`/parsers/${parserModal.parser.id}`, { method: 'PATCH', body });
+      else await api('/parsers', { method: 'POST', body });
+      toast(parserModal.parser ? '解析接口已更新' : '解析接口已添加');
+      setParserModal({ open: false, parser: null });
+      await load();
+    } catch (err) { setParserError(err.message); } finally { setParserSaving(false); }
+  }
+
+  async function deleteParser() {
+    await api(`/parsers/${parserDelete.id}`, { method: 'DELETE', body: { confirm: true } });
+    toast('解析接口已删除');
+    setParserDelete(null);
+    await load();
   }
 
   if (loading) return <Spinner />;
@@ -114,6 +156,35 @@ export default function AdminPage() {
         </section>
       </div>
 
+      <section className="form-card">
+        <SectionHeading
+          title="解析接口"
+          description="用于微博等来源的站内解析播放。模板必须包含 {url} 占位符，例如 https://jx.example.com/?url={url}。"
+          action={<button className="button button-secondary button-small" onClick={() => openParserModal(null)}><Plus size={15} />添加解析接口</button>}
+        />
+        {parsers.length === 0 ? <p className="inline-empty">还没有解析接口。添加后，微博等来源就可以站内解析播放；B 站使用官方内嵌播放器，不需要解析接口。</p> : (
+          <div className="data-table-container">
+            <table className="data-table">
+              <thead><tr><th>名称</th><th>模板</th><th>状态</th><th>排序</th><th>备注</th><th>操作</th></tr></thead>
+              <tbody>{parsers.map((parser) => (
+                <tr key={parser.id}>
+                  <td><strong>{parser.name}</strong></td>
+                  <td><code className="parser-template">{parser.urlTemplate}</code></td>
+                  <td><span className={`status-dot-text ${parser.enabled ? 'active' : 'disabled'}`}>{parser.enabled ? '已启用' : '已停用'}</span></td>
+                  <td>{parser.sortOrder}</td>
+                  <td>{parser.note || '—'}</td>
+                  <td><div className="button-row">
+                    <button className="icon-button subtle" title="编辑解析接口" onClick={() => openParserModal(parser)}><Pencil size={15} /></button>
+                    <button className="icon-button subtle danger-hover" title="删除解析接口" onClick={() => setParserDelete(parser)}><Trash2 size={15} /></button>
+                  </div></td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        )}
+        <p className="form-hint">第三方解析服务会看到来源链接与访问者 IP，请优先使用 https 接口；解析结果只在播放时实时使用，不会保存到数据库。</p>
+      </section>
+
       <section className="form-card activity-card">
         <SectionHeading title="最近操作" description="记录新增、编辑、删除和备份等关键操作，最多显示最近 200 条。" />
         <div className="activity-list">
@@ -130,6 +201,35 @@ export default function AdminPage() {
       </Modal>
 
       <ConfirmDialog open={Boolean(userAction)} onClose={() => setUserAction(null)} onConfirm={() => updateUser(userAction, { status: userAction?.status === 'active' ? 'disabled' : 'active' })} title={userAction?.status === 'active' ? '停用成员' : '启用成员'} message={userAction?.status === 'active' ? `确定停用 ${userAction?.displayName} 吗？其登录会话会立即失效，个人观看记录仍会保留。` : `确定重新启用 ${userAction?.displayName} 吗？`} confirmText={userAction?.status === 'active' ? '确认停用' : '确认启用'} />
+
+      <Modal
+        open={parserModal.open}
+        onClose={() => setParserModal({ open: false, parser: null })}
+        title={parserModal.parser ? '编辑解析接口' : '添加解析接口'}
+        description="模板中的 {url} 会替换为来源链接的 URL 编码结果。"
+        footer={<>
+          <button className="button button-secondary" onClick={() => setParserModal({ open: false, parser: null })} disabled={parserSaving}>取消</button>
+          <button type="submit" form="parser-form" className="button button-primary" disabled={parserSaving}>{parserSaving ? '保存中…' : '保存'}</button>
+        </>}
+      >
+        <form id="parser-form" className="form-grid" onSubmit={saveParser}>
+          <Field label="名称" required><input value={parserForm.name} onChange={(e) => setParserForm({ ...parserForm, name: e.target.value })} maxLength={60} /></Field>
+          <Field label="排序" hint="数字越小越靠前"><input type="number" min="0" max="999" value={parserForm.sortOrder} onChange={(e) => setParserForm({ ...parserForm, sortOrder: e.target.value })} /></Field>
+          <Field label="模板" hint="必须包含 {url}" className="field-wide"><input value={parserForm.urlTemplate} onChange={(e) => setParserForm({ ...parserForm, urlTemplate: e.target.value })} placeholder="https://jx.example.com/?url={url}" /></Field>
+          <Field label="备注" className="field-wide"><input value={parserForm.note} onChange={(e) => setParserForm({ ...parserForm, note: e.target.value })} maxLength={500} /></Field>
+          <div className="checkbox-row field-wide"><label><input type="checkbox" checked={parserForm.enabled} onChange={(e) => setParserForm({ ...parserForm, enabled: e.target.checked })} />启用</label></div>
+          <FormError>{parserError}</FormError>
+        </form>
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(parserDelete)}
+        onClose={() => setParserDelete(null)}
+        onConfirm={deleteParser}
+        title="删除解析接口"
+        message={`确定删除解析接口「${parserDelete?.name || ''}」吗？使用它的来源会回到外链观看。`}
+        confirmText="确认删除"
+      />
     </div>
   );
 }

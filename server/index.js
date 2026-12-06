@@ -10,6 +10,8 @@ import sourceRoutes from './routes/sources.js';
 import subtitleRoutes from './routes/subtitles.js';
 import progressRoutes from './routes/progress.js';
 import libraryRoutes from './routes/library.js';
+import parserRoutes from './routes/parsers.js';
+import lookupRoutes from './routes/lookup.js';
 
 const app = express();
 app.disable('x-powered-by');
@@ -54,6 +56,8 @@ app.use('/api/sources', sourceRoutes);
 app.use('/api/subtitles', subtitleRoutes);
 app.use('/api/progress', progressRoutes);
 app.use('/api/library', libraryRoutes);
+app.use('/api/parsers', parserRoutes);
+app.use('/api/lookup', lookupRoutes);
 
 app.use('/api', (_req, _res, next) => next(new HttpError(404, '接口不存在')));
 

@@ -20,6 +20,10 @@ export default function TitleFormPage() {
   const [loading, setLoading] = useState(editing);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [doubanUrl, setDoubanUrl] = useState('');
+  const [lookupLoading, setLookupLoading] = useState(false);
+  const [lookupError, setLookupError] = useState('');
+  const [doubanRating, setDoubanRating] = useState(null);
 
   useEffect(() => {
     if (!editing) return;
@@ -35,6 +39,32 @@ export default function TitleFormPage() {
   }, [id, editing]);
 
   function update(key, value) { setForm((old) => ({ ...old, [key]: value })); }
+
+  async function lookupDouban() {
+    const input = doubanUrl.trim();
+    if (!input) {
+      setLookupError('请先粘贴豆瓣链接或豆瓣条目 ID');
+      return;
+    }
+    setLookupLoading(true);
+    setLookupError('');
+    try {
+      const result = await api(`/lookup/douban?url=${encodeURIComponent(input)}`);
+      const recognized = result.title || {};
+      setForm((old) => {
+        const next = { ...old };
+        Object.entries(recognized).forEach(([key, value]) => {
+          if (value !== null && value !== undefined && value !== '') next[key] = value;
+        });
+        return next;
+      });
+      setDoubanRating(result.doubanRating ?? null);
+    } catch (err) {
+      setLookupError(err.message);
+    } finally {
+      setLookupLoading(false);
+    }
+  }
 
   async function submit(event) {
     event.preventDefault();
@@ -58,6 +88,21 @@ export default function TitleFormPage() {
       <form className="title-form-layout" onSubmit={submit}>
         <div className="form-card">
           <h2>基础信息</h2>
+          <div className="douban-lookup">
+            <Field label="豆瓣链接" hint="粘贴豆瓣条目链接或条目 ID，自动填入下方基础信息">
+              <div className="douban-lookup-row">
+                <input
+                  value={doubanUrl}
+                  onChange={(e) => setDoubanUrl(e.target.value)}
+                  placeholder="https://movie.douban.com/subject/1292052/"
+                  onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); lookupDouban(); } }}
+                />
+                <button type="button" className="button button-secondary" onClick={lookupDouban} disabled={lookupLoading}>{lookupLoading ? '识别中…' : '识别'}</button>
+              </div>
+            </Field>
+            <FormError>{lookupError}</FormError>
+            {doubanRating !== null && <p className="form-hint">豆瓣评分 {doubanRating}（仅显示，不会保存）。识别结果已填入表单，请核对后再保存。</p>}
+          </div>
           <div className="form-grid">
             <Field label="中文名称" required className="span-2"><input value={form.name} onChange={(e) => update('name', e.target.value)} required maxLength={200} placeholder="例如：某档外国综艺节目" /></Field>
             <Field label="原名"><input value={form.originalName} onChange={(e) => update('originalName', e.target.value)} maxLength={200} /></Field>

@@ -34,3 +34,10 @@ export const FORMAT_LABELS = {
 };
 
 export const TITLE_STATUS_OPTIONS = Object.entries(WATCH_LABELS).map(([value, label]) => ({ value, label }));
+
+// 可以通过站内内嵌/解析播放的来源平台（网盘在接入公开接口前仍走外链）。
+export const EMBED_PLATFORMS = ['bilibili', 'weibo', 'other'];
+
+export function buildParserSrc(template, url) {
+  return String(template || '').replaceAll('{url}', encodeURIComponent(String(url || '')));
+}

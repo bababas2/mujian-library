@@ -139,6 +139,20 @@ export function mapSubtitle(row) {
   };
 }
 
+export function mapParser(row) {
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    name: row.name,
+    urlTemplate: row.url_template,
+    enabled: Boolean(row.enabled),
+    sortOrder: Number(row.sort_order || 0),
+    note: row.note || '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 export const titleSelect = `
   SELECT t.*,
     ut.watch_status, ut.is_favorite, ut.rating, ut.private_note, ut.updated_at AS personal_updated_at,

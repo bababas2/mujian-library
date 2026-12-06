@@ -1,16 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
-  ArrowLeft, Captions, CheckCircle2, CirclePlay, ExternalLink,
+  ArrowLeft, Captions, CheckCircle2, CirclePlay, Download, ExternalLink,
   Link2, Pause, Unlink2,
 } from 'lucide-react';
-import { api } from '../lib/api.js';
+import { api, downloadFile } from '../lib/api.js';
 import { useToast } from '../context/ToastContext.jsx';
 import Spinner from '../components/Spinner.jsx';
 import EmptyState from '../components/EmptyState.jsx';
 import { SourceStatusBadge } from '../components/StatusBadge.jsx';
 import { episodeFullLabel, formatSeconds } from '../lib/format.js';
-import { PLATFORM_LABELS } from '../lib/constants.js';
+import { EMBED_PLATFORMS, PLATFORM_LABELS, buildParserSrc } from '../lib/constants.js';
 
 export default function PlayerPage() {
   const { episodeId } = useParams();
@@ -31,6 +31,13 @@ export default function PlayerPage() {
   const [saving, setSaving] = useState(false);
   const [playerError, setPlayerError] = useState('');
   const resumedRef = useRef(false);
+  const markedRef = useRef('');
+  const [parsers, setParsers] = useState([]);
+  const [parserId, setParserId] = useState(() => localStorage.getItem('screening.parserId') || '');
+  const [mode, setMode] = useState('embed');
+  const [embed, setEmbed] = useState(null);
+  const [embedError, setEmbedError] = useState('');
+  const [manualMinutes, setManualMinutes] = useState('');
 
   const rememberPosition = useCallback(() => {
     const video = videoRef.current;
@@ -101,6 +108,19 @@ export default function PlayerPage() {
     };
   }, [rememberPosition, flushProgress]);
 
+  useEffect(() => {
+    let cancelled = false;
+    api('/parsers').then((result) => {
+      if (cancelled) return;
+      const list = result.parsers || [];
+      setParsers(list);
+      setParserId((current) => (list.some((item) => String(item.id) === String(current))
+        ? current
+        : list[0] ? String(list[0].id) : ''));
+    }).catch(() => { if (!cancelled) setParsers([]); });
+    return () => { cancelled = true; };
+  }, []);
+
   const source = data?.sources.find((item) => String(item.id) === String(sourceId));
   const playableSubtitles = data?.subtitles.filter((item) => item.hasFile && ['srt', 'vtt'].includes(item.format)) || [];
   const subtitle = data?.subtitles.find((item) => String(item.id) === String(subtitleId));
@@ -108,6 +128,18 @@ export default function PlayerPage() {
   useEffect(() => {
     playbackRef.current = { ...playbackRef.current, episode, source, subtitle };
   }, [episode, source, subtitle]);
+
+  useEffect(() => {
+    if (!episode || !source || source.platform === 'direct') return;
+    if (mode !== 'embed' || !embed) return;
+    const key = `${episode.id}:${source.id}`;
+    if (markedRef.current === key) return;
+    markedRef.current = key;
+    if (episode.progress.status === 'watched') return;
+    api(`/progress/episodes/${episode.id}`, { method: 'PUT', body: { status: 'watching', lastSourceId: source.id } })
+      .then((result) => setEpisode((old) => (old?.id === result.episode.id ? result.episode : old)))
+      .catch(() => {});
+  }, [episode, source, embed, mode]);
 
   const saveProgress = useCallback(async (final = false) => {
     const video = videoRef.current;
@@ -142,7 +174,35 @@ export default function PlayerPage() {
   useEffect(() => {
     resumedRef.current = false;
     setPlayerError('');
-  }, [sourceId]);
+    setMode('embed');
+    setEmbed(null);
+    setEmbedError('');
+    setManualMinutes('');
+    if (!source) return undefined;
+    let cancelled = false;
+    async function prepare() {
+      if (source.platform === 'bilibili') {
+        try {
+          const result = await api(`/lookup/bilibili?url=${encodeURIComponent(source.url)}`);
+          if (cancelled) return;
+          if (result.supported) setEmbed({ kind: 'bilibili', src: result.embedUrl, canonicalUrl: result.canonicalUrl });
+          else setEmbedError('这个 B 站链接（番剧等）暂不支持站内内嵌，请前往原平台观看。');
+        } catch (err) {
+          if (!cancelled) setEmbedError(err.message);
+        }
+        return;
+      }
+      if (!EMBED_PLATFORMS.includes(source.platform)) return;
+      const parser = parsers.find((item) => String(item.id) === String(parserId)) || parsers[0];
+      if (!parser) {
+        setEmbedError('管理员尚未配置解析接口，暂时无法站内解析播放。');
+        return;
+      }
+      setEmbed({ kind: 'parser', src: buildParserSrc(parser.urlTemplate, source.url), parserId: parser.id, parserName: parser.name });
+    }
+    prepare();
+    return () => { cancelled = true; };
+  }, [sourceId, source, parsers, parserId]);
 
   function changeSource(nextSourceId) {
     if (String(nextSourceId) === String(sourceId)) return;
@@ -185,6 +245,40 @@ export default function PlayerPage() {
     } catch (err) { toast(err.message, 'error'); }
   }
 
+  async function saveManualProgress(seconds) {
+    if (!episode) return;
+    const position = Math.max(0, Math.round(seconds));
+    try {
+      const result = await api(`/progress/episodes/${episode.id}`, {
+        method: 'PUT',
+        body: {
+          positionSeconds: position,
+          durationSeconds: 0,
+          status: 'watching',
+          lastSourceId: source?.id,
+          lastSubtitleId: subtitle?.id || null,
+        },
+      });
+      setEpisode(result.episode);
+      toast(`已记录到 ${formatSeconds(position)}`);
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  function submitManualMinutes(event) {
+    event.preventDefault();
+    const minutes = Number(manualMinutes);
+    if (!Number.isFinite(minutes) || minutes < 0) {
+      toast('请输入有效的分钟数', 'error');
+      return;
+    }
+    saveManualProgress(minutes * 60);
+  }
+
+  function chooseParser(nextId) {
+    setParserId(String(nextId));
+    localStorage.setItem('screening.parserId', String(nextId));
+  }
+
   function changeSpeed(value) {
     const rate = Number(value);
     setSpeed(rate);
@@ -219,17 +313,59 @@ export default function PlayerPage() {
                 {subtitle && <track key={subtitle.id} kind="subtitles" src={`/api/subtitles/${subtitle.id}/vtt`} srcLang={subtitle.language} label={`${subtitle.groupName || '字幕'} ${subtitle.variant === 'traditional' ? '繁体' : ''}`} default />}
                 你的浏览器不支持 HTML5 视频播放。
               </video>
+            ) : mode === 'embed' && embed ? (
+              <iframe
+                className="embed-frame"
+                src={embed.src}
+                title="站内播放器"
+                allow="fullscreen; picture-in-picture; encrypted-media"
+                allowFullScreen
+                referrerPolicy="no-referrer"
+              />
             ) : (
               <div className="external-player-placeholder">
                 <span className="external-player-icon"><ExternalLink size={34} /></span>
                 <h2>{source ? `前往${PLATFORM_LABELS[source.platform]}观看` : '这一集还没有可用片源'}</h2>
-                <p>微博、B站和网盘链接需要在原平台或外部播放器中打开，本站无法读取那里的真实播放进度。</p>
+                <p>{source ? (mode === 'external' && embed ? '已切换到原平台观看，可随时切回站内观看。' : embedError || '站内解析暂时不可用，可以前往原平台观看。') : '添加微博、B站、网盘或直链后，就可以在这里观看。'}</p>
                 {source && <a href={source.url} target="_blank" rel="noreferrer" className="button button-primary button-large">打开原平台<ExternalLink size={18} /></a>}
                 {!source && <Link to={`/titles/${episode.titleId}`} className="button button-primary">去添加片源</Link>}
               </div>
             )}
             {playerError && <div className="player-error"><Unlink2 size={18} /><p>{playerError}</p><a href={source.url} target="_blank" rel="noreferrer" className="button button-secondary button-small">外部打开</a><button className="icon-button subtle" onClick={() => setPlayerError('')}>×</button></div>}
           </div>
+
+          {source && source.platform !== 'direct' && (
+            <div className="embed-toolbar">
+              <div className="segmented-control">
+                <button className={mode === 'embed' ? 'active' : ''} onClick={() => setMode('embed')} disabled={!embed}>站内观看</button>
+                <button className={mode === 'external' ? 'active' : ''} onClick={() => setMode('external')}>原平台</button>
+              </div>
+              {mode === 'embed' && embed?.kind === 'parser' && parsers.length > 1 && (
+                <label className="embed-parser-select">
+                  <span>解析接口</span>
+                  <select value={String(parserId)} onChange={(e) => chooseParser(e.target.value)}>
+                    {parsers.map((item) => <option key={item.id} value={String(item.id)}>{item.name}</option>)}
+                  </select>
+                </label>
+              )}
+              {mode === 'embed' && embed && (
+                <span className="muted">
+                  {embed.kind === 'bilibili' ? 'B 站官方内嵌播放器' : `第三方解析接口「${embed.parserName}」`}，无法自动读取播放进度，可手动记录。
+                </span>
+              )}
+            </div>
+          )}
+
+          {source && source.platform !== 'direct' && (
+            <form className="manual-progress" onSubmit={submitManualMinutes}>
+              <span>手动记录进度</span>
+              <input type="number" min="0" step="1" value={manualMinutes} onChange={(e) => setManualMinutes(e.target.value)} placeholder="分钟" aria-label="看到第几分钟" />
+              <button className="button button-secondary button-small" type="submit">记录</button>
+              <button className="button button-ghost button-small" type="button" onClick={() => saveManualProgress((episode.progress.positionSeconds || 0) + 60)}>+1 分钟</button>
+              <button className="button button-ghost button-small" type="button" onClick={() => saveManualProgress((episode.progress.positionSeconds || 0) + 300)}>+5 分钟</button>
+              <span className="muted">当前 {formatSeconds(episode.progress.positionSeconds || 0)}</span>
+            </form>
+          )}
 
           <div className="player-title-block">
             <div><p className="eyebrow">{episode.titleName}</p><h1>{episodeFullLabel(episode, episode.titleKind)}</h1>{episode.airDate && <p className="muted">播出日期 {episode.airDate}</p>}</div>
@@ -239,10 +375,18 @@ export default function PlayerPage() {
           <div className="player-controls-panel">
             <label><span>片源</span><select value={sourceId} onChange={(e) => changeSource(e.target.value)}>{data.sources.map((item) => <option key={item.id} value={item.id}>{PLATFORM_LABELS[item.platform]} · {item.quality || item.groupName || `来源 #${item.id}`}</option>)}</select></label>
             <label><span>字幕</span><select value={subtitleId} onChange={(e) => setSubtitleId(e.target.value)} disabled={!playableSubtitles.length}><option value="">不加载字幕</option>{playableSubtitles.map((item) => <option key={item.id} value={item.id}>{item.groupName || '字幕'} · {item.variant === 'traditional' ? '繁体' : '简体'} · {item.format.toUpperCase()}</option>)}</select></label>
-            <label><span>倍速</span><select value={speed} onChange={(e) => changeSpeed(e.target.value)}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
+            <label><span>倍速</span><select value={speed} onChange={(e) => changeSpeed(e.target.value)} disabled={source?.platform !== 'direct'}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
             {source && <a href={source.url} target="_blank" rel="noreferrer" className="button button-ghost"><ExternalLink size={16} />外部打开</a>}
           </div>
           {subtitle && <p className="subtitle-support-note"><Captions size={15} />正在使用 {subtitle.groupName || '未标注字幕组'} 的 {subtitle.format.toUpperCase()} 字幕。若时间轴不同，请在详情页切换适用版本；ASS 特效字幕请下载后使用本地播放器。</p>}
+          {source && source.platform !== 'direct' && mode === 'embed' && embed && (
+            <p className="subtitle-support-note">
+              <Captions size={15} />站内内嵌播放无法叠加本站字幕。
+              {subtitle && !subtitle.isEmbedded && subtitle.fileName && (
+                <button className="button button-ghost button-small" onClick={() => downloadFile(`/subtitles/${subtitle.id}/download`, subtitle.fileName).catch((err) => toast(err.message, 'error'))}><Download size={14} />下载字幕</button>
+              )}
+            </p>
+          )}
           {source?.extractCode && <p className="subtitle-support-note">提取码：<code>{source.extractCode}</code>{source.archivePassword ? ` · 解压密码：${source.archivePassword}` : ''}</p>}
         </div>
 

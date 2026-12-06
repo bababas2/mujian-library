@@ -167,6 +167,7 @@ function exportData(userId, isAdmin) {
     : db.prepare('SELECT * FROM progress WHERE user_id = ? ORDER BY episode_id').all(userId);
   const users = isAdmin ? db.prepare('SELECT id, username, display_name, role, status, created_at FROM users ORDER BY id').all() : undefined;
   const groups = db.prepare('SELECT * FROM title_groups ORDER BY id').all();
+  const parsers = isAdmin ? db.prepare('SELECT * FROM parsers ORDER BY id').all() : undefined;
   return {
     format: 'screening-room-backup',
     version: 1,
@@ -181,6 +182,7 @@ function exportData(userId, isAdmin) {
     subtitles,
     userTitles,
     progress,
+    parsers,
   };
 }
 
