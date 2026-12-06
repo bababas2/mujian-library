@@ -2,8 +2,8 @@ import crypto from 'node:crypto';
 import { config } from './config.js';
 
 const DEFAULT_STREAM_SUFFIXES = ['.bilivideo.com', '.bilivideo.cn'];
-// 微博视频 CDN 经常返回 http 地址，因此这两个后缀同时允许 http 与 https。
-const WEIBO_STREAM_SUFFIXES = ['.weibocdn.com', '.miaopai.com'];
+// 微博视频 CDN 经常返回 http 地址，且流可能落在 weibocdn / sinaimg（us、mvas 等子域），因此这些后缀同时允许 http 与 https。
+const WEIBO_STREAM_SUFFIXES = ['.weibocdn.com', '.miaopai.com', '.sinaimg.cn'];
 const TOKEN_TTL_MS = 30 * 60 * 1000;
 
 function matchesExtraHost(host) {

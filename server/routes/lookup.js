@@ -231,7 +231,7 @@ function weiboDuration(info) {
 }
 
 function weiboXsrf(cookie) {
-  const match = /(?:^|;\s*)x-xsrf-token=([^;]+)/i.exec(cookie || '');
+  const match = /(?:^|;\s*)(?:x-xsrf-token|xsrf-token|xsrf_token)=([^;]+)/i.exec(cookie || '');
   if (!match) return '';
   try {
     return decodeURIComponent(match[1]);
