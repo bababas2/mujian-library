@@ -1,0 +1,10 @@
+node_modules/
+dist/
+data/*.sqlite*
+data/subtitles/*
+!data/subtitles/.gitkeep
+.env
+*.log
+.DS_Store
+playwright-report/
+test-results/

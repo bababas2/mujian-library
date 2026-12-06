@@ -1,0 +1,135 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Copy, Database, Download, Link2, ShieldCheck, UserCheck, UserMinus, UserPlus, Users,
+} from 'lucide-react';
+import { api, copyText, downloadFile } from '../lib/api.js';
+import { useAuth } from '../context/AuthContext.jsx';
+import { useToast } from '../context/ToastContext.jsx';
+import { PageHeading, SectionHeading, Field, FormError } from '../components/Forms.jsx';
+import Spinner from '../components/Spinner.jsx';
+import Modal from '../components/Modal.jsx';
+import ConfirmDialog from '../components/ConfirmDialog.jsx';
+import { formatDate, formatRelative } from '../lib/format.js';
+
+export default function AdminPage() {
+  const { user: currentUser } = useAuth();
+  const { toast } = useToast();
+  const [users, setUsers] = useState([]);
+  const [invites, setInvites] = useState([]);
+  const [activities, setActivities] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteRole, setInviteRole] = useState('member');
+  const [inviteDays, setInviteDays] = useState(7);
+  const [newInvite, setNewInvite] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [userAction, setUserAction] = useState(null);
+
+  const load = useCallback(async () => {
+    try {
+      const [userData, inviteData, activityData] = await Promise.all([
+        api('/auth/users'), api('/auth/invites'), api('/library/activity'),
+      ]);
+      setUsers(userData.users);
+      setInvites(inviteData.invites);
+      setActivities(activityData.activities);
+    } catch (err) { toast(err.message, 'error'); } finally { setLoading(false); }
+  }, [toast]);
+
+  useEffect(() => { load(); }, [load]);
+
+  async function createInvite(event) {
+    event.preventDefault();
+    setSaving(true); setError('');
+    try {
+      const result = await api('/auth/invites', { method: 'POST', body: { role: inviteRole, expiresInDays: inviteDays } });
+      setNewInvite(result.invite);
+      load();
+    } catch (err) { setError(err.message); } finally { setSaving(false); }
+  }
+
+  async function updateUser(user, patch) {
+    try {
+      const result = await api(`/auth/users/${user.id}`, { method: 'PATCH', body: patch });
+      setUsers((old) => old.map((item) => item.id === user.id ? result.user : item));
+      toast('成员权限已更新');
+      setUserAction(null);
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  async function backup(kind) {
+    try {
+      if (kind === 'zip') await downloadFile('/library/backup', `screening-room-backup-${new Date().toISOString().slice(0, 10)}.zip`);
+      else await downloadFile('/library/export', `screening-room-full-${new Date().toISOString().slice(0, 10)}.json`);
+      toast('备份已开始下载');
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  if (loading) return <Spinner />;
+
+  return (
+    <div className="admin-page page-enter">
+      <PageHeading eyebrow="MEMBERS & DATA" title="成员与管理" description="邀请可信的朋友加入，维护角色权限，并定期备份片库。" actions={<button className="button button-primary" onClick={() => { setInviteOpen(true); setNewInvite(null); setError(''); }}><UserPlus size={17} />邀请成员</button>} />
+      <div className="admin-summary">
+        <div><Users size={20} /><strong>{users.length}</strong><span>成员账号</span></div>
+        <div><ShieldCheck size={20} /><strong>{users.filter((user) => user.role === 'admin').length}</strong><span>管理员</span></div>
+        <div><Link2 size={20} /><strong>{invites.filter((invite) => !invite.usedAt && new Date(invite.expiresAt) > new Date()).length}</strong><span>有效邀请</span></div>
+      </div>
+
+      <section className="form-card admin-users">
+        <SectionHeading title="成员" description="普通成员可增改作品、片源和字幕；删除及成员管理仅管理员可用。" />
+        <div className="data-table-container">
+          <table className="data-table">
+            <thead><tr><th>成员</th><th>角色</th><th>状态</th><th>已看分集</th><th>加入时间</th><th>操作</th></tr></thead>
+            <tbody>{users.map((user) => (
+              <tr key={user.id}>
+                <td><div className="member-cell"><span className="user-avatar">{user.displayName.slice(0, 1)}</span><div><strong>{user.displayName}{user.id === currentUser.id && <small>你</small>}</strong><span>@{user.username}</span></div></div></td>
+                <td><select className="table-select" value={user.role} disabled={user.id === currentUser.id} onChange={(e) => updateUser(user, { role: e.target.value })}><option value="member">成员</option><option value="admin">管理员</option></select></td>
+                <td><span className={`status-dot-text ${user.status}`}>{user.status === 'active' ? '正常' : '已停用'}</span></td>
+                <td>{user.watchedEpisodes}</td>
+                <td>{formatDate(user.createdAt)}</td>
+                <td>{user.id !== currentUser.id && <button className="button button-ghost button-small" onClick={() => setUserAction(user)}>{user.status === 'active' ? <><UserMinus size={15} />停用</> : <><UserCheck size={15} />启用</>}</button>}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+      </section>
+
+      <div className="admin-two-columns">
+        <section className="form-card">
+          <SectionHeading title="数据备份" description="完整备份包含全部资料、成员观看记录和字幕原文件。" />
+          <div className="backup-actions">
+            <div><Database size={22} /><div><strong>ZIP 完整备份</strong><p>结构化 JSON + 全部已上传字幕文件</p></div><button className="button button-secondary button-small" onClick={() => backup('zip')}><Download size={15} />下载 ZIP</button></div>
+            <div><Download size={22} /><div><strong>完整 JSON 资料</strong><p>便于查看和迁移，不包含字幕二进制文件</p></div><button className="button button-ghost button-small" onClick={() => backup('json')}>导出 JSON</button></div>
+          </div>
+          <p className="form-hint">为保护隐私，管理端导出不包含成员评分和私人笔记，但保留观看状态、进度与收藏。请妥善保存备份；当前版本不提供网页端导入。</p>
+        </section>
+        <section className="form-card">
+          <SectionHeading title="邀请记录" description="每个邀请链接只能使用一次。" />
+          <div className="invite-history">
+            {invites.slice(0, 8).map((invite) => <div key={invite.id}><span className={`invite-state ${invite.usedAt ? 'used' : new Date(invite.expiresAt) <= new Date() ? 'expired' : 'active'}`}>{invite.usedAt ? '已使用' : new Date(invite.expiresAt) <= new Date() ? '已过期' : '有效'}</span><strong>{invite.role === 'admin' ? '管理员邀请' : '成员邀请'}</strong><small>{invite.usedByName ? `${invite.usedByName} · ` : ''}{formatRelative(invite.createdAt)}</small></div>)}
+            {!invites.length && <p className="inline-empty">还没有创建过邀请。</p>}
+          </div>
+        </section>
+      </div>
+
+      <section className="form-card activity-card">
+        <SectionHeading title="最近操作" description="记录新增、编辑、删除和备份等关键操作，最多显示最近 200 条。" />
+        <div className="activity-list">
+          {activities.slice(0, 30).map((activity) => <div key={activity.id}><span>{activity.userName}</span><p>{activity.summary || activity.action}</p><time>{formatRelative(activity.createdAt)}</time></div>)}
+        </div>
+      </section>
+
+      <Modal open={inviteOpen} onClose={() => setInviteOpen(false)} title={newInvite ? '邀请链接已生成' : '邀请新成员'} description={newInvite ? '链接仅显示这一次，请复制后发送给对方。' : '被邀请人无需公开注册，链接使用一次后失效。'} footer={newInvite ? <button className="button button-primary" onClick={() => setInviteOpen(false)}>完成</button> : <><button className="button button-secondary" onClick={() => setInviteOpen(false)}>取消</button><button type="submit" form="invite-form" className="button button-primary" disabled={saving}>{saving ? '生成中…' : '生成邀请链接'}</button></>}>
+        {newInvite ? <div className="invite-result"><input readOnly value={`${window.location.origin}${newInvite.invitePath}`} onFocus={(e) => e.target.select()} /><button className="button button-primary" onClick={async () => { if (await copyText(`${window.location.origin}${newInvite.invitePath}`)) toast('邀请链接已复制'); }}><Copy size={16} />复制链接</button><p className="form-hint">{newInvite.role === 'admin' ? '管理员邀请' : '普通成员邀请'} · 有效期至 {formatDate(newInvite.expiresAt, true)}</p></div> : <form id="invite-form" className="form-grid" onSubmit={createInvite}>
+          <Field label="成员角色"><select value={inviteRole} onChange={(e) => setInviteRole(e.target.value)}><option value="member">普通成员：可增改内容</option><option value="admin">管理员：可删除和管理成员</option></select></Field>
+          <Field label="有效天数"><select value={inviteDays} onChange={(e) => setInviteDays(e.target.value)}><option value="1">1 天</option><option value="7">7 天</option><option value="30">30 天</option></select></Field>
+          <FormError>{error}</FormError>
+        </form>}
+      </Modal>
+
+      <ConfirmDialog open={Boolean(userAction)} onClose={() => setUserAction(null)} onConfirm={() => updateUser(userAction, { status: userAction?.status === 'active' ? 'disabled' : 'active' })} title={userAction?.status === 'active' ? '停用成员' : '启用成员'} message={userAction?.status === 'active' ? `确定停用 ${userAction?.displayName} 吗？其登录会话会立即失效，个人观看记录仍会保留。` : `确定重新启用 ${userAction?.displayName} 吗？`} confirmText={userAction?.status === 'active' ? '确认停用' : '确认启用'} />
+    </div>
+  );
+}
