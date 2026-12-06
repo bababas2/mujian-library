@@ -459,7 +459,7 @@ export default function PlayerPage() {
           </div>
 
           <div className="player-controls-panel">
-            <label><span>片源</span><select value={sourceId} onChange={(e) => changeSource(e.target.value)}>{data.sources.map((item) => <option key={item.id} value={item.id}>{PLATFORM_LABELS[item.platform]} · {item.quality || item.groupName || `来源 #${item.id}`}</option>)}</select></label>
+            <label><span>片源</span><select value={sourceId} onChange={(e) => changeSource(e.target.value)}>{data.sources.map((item, index) => <option key={item.id} value={item.id}>{PLATFORM_LABELS[item.platform]} · {item.quality || item.groupName || `来源 ${index + 1}`}</option>)}</select></label>
             <label><span>字幕</span><select value={subtitleId} onChange={(e) => setSubtitleId(e.target.value)} disabled={!playableSubtitles.length}><option value="">不加载字幕</option>{playableSubtitles.map((item) => <option key={item.id} value={item.id}>{item.groupName || '字幕'} · {item.variant === 'traditional' ? '繁体' : '简体'} · {item.format.toUpperCase()}</option>)}</select></label>
             {stream && stream.qualities.length > 0 && (
               <label><span>清晰度</span><select value={String(stream.currentKey)} onChange={(e) => changeQuality(e.target.value)}>{stream.qualities.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}</select></label>
