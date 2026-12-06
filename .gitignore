@@ -1,5 +1,7 @@
 node_modules/
 dist/
+.uploads/
+.trae/
 data/*.sqlite*
 data/subtitles/*
 !data/subtitles/.gitkeep
