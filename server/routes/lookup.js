@@ -90,7 +90,7 @@ function writeStreamCache(key, payload) {
   streamCache.set(key, { at: Date.now(), payload });
 }
 
-async function resolveBilibiliStream(parsed, qn) {
+async function resolveBilibiliStream(parsed, qnKey) {
   const base = config.bilibiliApiBase.replace(/\/+$/, '');
   const query = parsed.bvid ? `bvid=${parsed.bvid}` : `aid=${parsed.aid}`;
   const cookie = config.bilibiliCookie;
@@ -102,7 +102,7 @@ async function resolveBilibiliStream(parsed, qn) {
   const page = pages[Math.min(parsed.page, pages.length) - 1];
   const cid = page?.cid;
   if (!cid) return { error: '无法读取这个分 P 的信息' };
-  const requested = Number.isInteger(qn) && qn > 0 ? qn : 80;
+  const requested = /^\d+$/.test(String(qnKey || '')) ? String(qnKey) : '80';
   const play = await fetchJson(
     `${base}/x/player/playurl?${query}&cid=${cid}&qn=${requested}&fnval=1&platform=html5&high_quality=1`,
     { referer: BILIBILI_REFERER, cookie },
@@ -114,13 +114,13 @@ async function resolveBilibiliStream(parsed, qn) {
   }
   const descriptions = Array.isArray(data.accept_description) ? data.accept_description : [];
   const qualities = (Array.isArray(data.accept_quality) ? data.accept_quality : [])
-    .map((value, index) => ({ qn: Number(value), label: String(descriptions[index] || `${value}P`) }))
-    .filter((item) => Number.isInteger(item.qn) && item.qn > 0);
+    .map((value, index) => ({ key: String(value), label: String(descriptions[index] || `${value}P`) }))
+    .filter((item) => /^\d+$/.test(item.key) && Number(item.key) > 0);
   const timelength = Number(data.timelength);
   const durationSeconds = timelength > 0 ? timelength / 1000 : Number(page.duration) || 0;
   return {
     streamUrl: `/api/proxy/stream?token=${encodeURIComponent(signStreamUrl(durl.url))}`,
-    currentQn: Number(data.quality) || requested,
+    currentKey: String(data.quality || requested),
     qualities,
     durationSeconds: durationSeconds > 0 ? durationSeconds : null,
     videoTitle: String(view.data?.data?.title || '').trim(),
@@ -143,8 +143,7 @@ router.get('/bilibili', async (req, res) => {
   if (!config.bilibiliCookie) {
     return res.json({ ...parsed, mode: 'embed', streamError: '未配置 B 站 Cookie，清晰度受限' });
   }
-  const requested = Number(req.query.qn);
-  const wanted = Number.isInteger(requested) && requested > 0 ? requested : 80;
+  const wanted = /^\d+$/.test(String(req.query.qn || '')) ? String(req.query.qn) : '80';
   const cacheKey = `${parsed.bvid || `av${parsed.aid}`}:${parsed.page}:${wanted}`;
   const cached = readStreamCache(cacheKey);
   if (cached) return res.json({ ...parsed, mode: 'stream', ...cached });
@@ -165,8 +164,17 @@ router.get('/status', (_req, res) => {
 const WEIBO_HOSTS = new Set(['weibo.com', 'www.weibo.com', 'm.weibo.cn', 'weibo.cn', 'www.weibo.cn', 't.cn', 'video.weibo.com', 'tv.weibo.com']);
 const WEIBO_MOBILE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
 const BID_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
-const WEIBO_URLS_KEYS = ['mp4_1080p_mp4', 'mp4_720p_mp4', 'mp4_hd_mp4', 'mp4_ld_mp4'];
-const WEIBO_STREAM_FIELDS = ['stream_url_hd', 'mp4_hd_url', 'stream_url', 'mp4_sd_url'];
+const WEIBO_QUALITY_LABELS = {
+  mp4_1080p_mp4: '1080P',
+  mp4_720p_mp4: '720P',
+  mp4_hd_mp4: '高清',
+  stream_url_hd: '高清',
+  mp4_hd_url: '高清',
+  mp4_ld_mp4: '流畅',
+  stream_url: '流畅',
+  mp4_sd_url: '流畅',
+};
+const WEIBO_QUALITY_ORDER = ['mp4_1080p_mp4', 'mp4_720p_mp4', 'mp4_hd_mp4', 'stream_url_hd', 'mp4_hd_url', 'mp4_ld_mp4', 'stream_url', 'mp4_sd_url'];
 
 /** 微博网页版用 base62 的 bid 表示同一篇内容，这里换算回数字 mid。 */
 function weiboBidToMid(bid) {
@@ -213,22 +221,35 @@ function parseWeibo(url) {
   return null;
 }
 
-function pickWeiboStream(info) {
-  if (!info || typeof info !== 'object') return null;
-  const candidates = [];
+function collectWeiboStreams(info) {
+  if (!info || typeof info !== 'object') return [];
+  const found = [];
   const urls = info.urls && typeof info.urls === 'object' ? info.urls : {};
-  for (const key of WEIBO_URLS_KEYS) {
-    if (typeof urls[key] === 'string') candidates.push(urls[key]);
+  for (const [key, value] of Object.entries(urls)) {
+    if (WEIBO_QUALITY_LABELS[key] && typeof value === 'string' && /^https?:\/\/\S+$/i.test(value)) {
+      found.push({ key, label: WEIBO_QUALITY_LABELS[key], url: value.trim() });
+    }
   }
   const playback = Array.isArray(info.playback_list) ? info.playback_list : [];
   for (const item of playback) {
-    if (typeof item?.play_info?.url === 'string') candidates.push(item.play_info.url);
+    const url = item?.play_info?.url;
+    if (typeof url !== 'string' || !/^https?:\/\/\S+$/i.test(url)) continue;
+    const label = String(item?.play_info?.quality_label || item?.play_info?.quality || '播放').trim();
+    found.push({ key: `playback:${label}:${found.length}`, label, url: url.trim() });
   }
-  for (const field of WEIBO_STREAM_FIELDS) {
-    if (typeof info[field] === 'string') candidates.push(info[field]);
+  for (const field of ['stream_url_hd', 'mp4_hd_url', 'stream_url', 'mp4_sd_url']) {
+    const value = typeof info[field] === 'string' ? info[field].trim() : '';
+    if (value && /^https?:\/\/\S+$/i.test(value)) found.push({ key: field, label: WEIBO_QUALITY_LABELS[field], url: value });
   }
-  const picked = candidates.map((value) => value.trim()).find((value) => /^https?:\/\/\S+$/i.test(value));
-  return picked || null;
+  const unique = [];
+  for (const item of found) {
+    if (!unique.some((existing) => existing.url === item.url)) unique.push(item);
+  }
+  const order = (item) => {
+    const index = WEIBO_QUALITY_ORDER.indexOf(item.key);
+    return index >= 0 ? index : WEIBO_QUALITY_ORDER.length + unique.indexOf(item);
+  };
+  return unique.sort((a, b) => order(a) - order(b));
 }
 
 function weiboDuration(info) {
@@ -258,9 +279,9 @@ async function resolveWeiboByMid(mid) {
     return { error: payload?.msg || payload?.message || '微博接口没有返回这条内容（可能需要配置 WEIBO_COOKIE）' };
   }
   const info = payload.data.page_info?.media_info;
-  const rawStreamUrl = pickWeiboStream(info);
-  if (!rawStreamUrl) return { error: '这条微博里没有可解析的视频' };
-  return { rawStreamUrl, durationSeconds: weiboDuration(info) };
+  const streams = collectWeiboStreams(info);
+  if (streams.length === 0) return { error: '这条微博里没有可解析的视频' };
+  return { streams, durationSeconds: weiboDuration(info) };
 }
 
 async function resolveWeiboByOid(oid) {
@@ -276,39 +297,67 @@ async function resolveWeiboByOid(oid) {
     },
   );
   const info = result.ok ? result.data?.data?.Component_Play_Playinfo : null;
-  const rawStreamUrl = pickWeiboStream(info);
-  if (rawStreamUrl) return { rawStreamUrl, durationSeconds: weiboDuration(info) };
+  const streams = collectWeiboStreams(info);
+  if (streams.length > 0) return { streams, durationSeconds: weiboDuration(info) };
   const mid = info?.mid ? String(info.mid) : '';
   if (/^\d+$/.test(mid)) return resolveWeiboByMid(mid);
   return { error: '微博视频组件接口没有返回播放地址（可能需要配置 WEIBO_COOKIE）' };
 }
 
+/**
+ * t.cn 短链跟随到最终微博地址（允许 http，m.weibo.cn 落地页常见），
+ * 最终域名必须是微博域名，避免被当作跳板。
+ */
+async function resolveWeiboShortLink(start) {
+  const response = await fetch(start, {
+    redirect: 'follow',
+    headers: { 'User-Agent': WEIBO_MOBILE_UA },
+    signal: AbortSignal.timeout(8000),
+  });
+  response.body?.cancel?.();
+  let parsed;
+  try {
+    parsed = new URL(response.url || start);
+  } catch {
+    return null;
+  }
+  return WEIBO_HOSTS.has(parsed.hostname.toLowerCase()) ? parsed.toString() : null;
+}
+
 router.get('/weibo', async (req, res) => {
   const message = '链接不是可解析的微博视频';
   let url = parseInputUrl(req.query.url, message);
-  if (url.protocol !== 'https:') throw new HttpError(400, message);
   if (url.hostname.toLowerCase() === 't.cn') {
-    const resolved = await resolveShortLink(url.toString(), WEIBO_HOSTS).catch(() => null);
+    // t.cn 短链的常见形态就是 http，统一升级为 https 再跟随。
+    const httpsStart = `https://t.cn${url.pathname}${url.search || ''}`;
+    const resolved = await resolveWeiboShortLink(httpsStart).catch(() => null);
     if (!resolved) throw new HttpError(502, '短链解析失败');
     url = new URL(resolved);
+  } else if (url.protocol !== 'https:') {
+    throw new HttpError(400, message);
   }
   const parsed = parseWeibo(url);
   if (!parsed) throw new HttpError(400, message);
-  const cacheKey = `weibo:${parsed.kind}:${parsed.kind === 'oid' ? parsed.oid : parsed.mid}`;
-  const cached = readStreamCache(cacheKey);
-  if (cached) return res.json(cached);
-  const resolved = parsed.kind === 'oid' ? await resolveWeiboByOid(parsed.oid) : await resolveWeiboByMid(parsed.mid);
-  if (!resolved.rawStreamUrl) {
-    return res.json({ supported: false, mode: 'embed', message: resolved.error });
+  const baseKey = `weibo:${parsed.kind}:${parsed.kind === 'oid' ? parsed.oid : parsed.mid}`;
+  let cached = readStreamCache(`${baseKey}:list`);
+  if (!cached) {
+    const resolved = parsed.kind === 'oid' ? await resolveWeiboByOid(parsed.oid) : await resolveWeiboByMid(parsed.mid);
+    if (!resolved.streams?.length) {
+      return res.json({ supported: false, mode: 'embed', message: resolved.error });
+    }
+    cached = { streams: resolved.streams, duration: resolved.durationSeconds };
+    writeStreamCache(`${baseKey}:list`, cached);
   }
-  const payload = {
+  const requestedKey = String(req.query.quality || '').trim();
+  const picked = cached.streams.find((item) => item.key === requestedKey) || cached.streams[0];
+  res.json({
     supported: true,
     mode: 'stream',
-    streamUrl: `/api/proxy/stream?token=${encodeURIComponent(signStreamUrl(resolved.rawStreamUrl))}`,
-    duration: resolved.durationSeconds,
-  };
-  writeStreamCache(cacheKey, payload);
-  res.json(payload);
+    streamUrl: `/api/proxy/stream?token=${encodeURIComponent(signStreamUrl(picked.url))}`,
+    qualities: cached.streams.map(({ key, label }) => ({ key, label })),
+    currentKey: picked.key,
+    duration: cached.duration,
+  });
 });
 
 /* -------------------------------- 豆瓣识别 -------------------------------- */

@@ -39,7 +39,7 @@ export default function PlayerPage() {
   const [embedError, setEmbedError] = useState('');
   const [manualMinutes, setManualMinutes] = useState('');
   const [stream, setStream] = useState(null);
-  const [qualityQn, setQualityQn] = useState(null);
+  const [qualityKey, setQualityKey] = useState(null);
   const [embedNote, setEmbedNote] = useState('');
   const seekOnLoadRef = useRef(0);
 
@@ -187,7 +187,7 @@ export default function PlayerPage() {
     setEmbedError('');
     setEmbedNote('');
     setStream(null);
-    setQualityQn(null);
+    setQualityKey(null);
     setManualMinutes('');
   }, [sourceId]);
 
@@ -197,7 +197,7 @@ export default function PlayerPage() {
     async function prepare() {
       if (source.platform === 'bilibili') {
         try {
-          const query = qualityQn ? `&qn=${qualityQn}` : '';
+          const query = qualityKey ? `&qn=${encodeURIComponent(qualityKey)}` : '';
           const result = await api(`/lookup/bilibili?url=${encodeURIComponent(source.url)}${query}`);
           if (cancelled) return;
           if (result.supported === false) {
@@ -208,7 +208,7 @@ export default function PlayerPage() {
             setStream({
               src: result.streamUrl,
               qualities: result.qualities || [],
-              currentQn: result.currentQn,
+              currentKey: result.currentKey,
               durationSeconds: result.durationSeconds,
               videoTitle: result.videoTitle,
               posterUrl: result.posterUrl,
@@ -227,13 +227,14 @@ export default function PlayerPage() {
       }
       if (source.platform === 'weibo') {
         try {
-          const result = await api(`/lookup/weibo?url=${encodeURIComponent(source.url)}`);
+          const qualityQuery = qualityKey ? `&quality=${encodeURIComponent(qualityKey)}` : '';
+          const result = await api(`/lookup/weibo?url=${encodeURIComponent(source.url)}${qualityQuery}`);
           if (cancelled) return;
           if (result.supported && result.streamUrl) {
             setStream({
               src: result.streamUrl,
-              qualities: [],
-              currentQn: null,
+              qualities: result.qualities || [],
+              currentKey: result.currentKey ?? null,
               durationSeconds: result.duration ?? null,
               videoTitle: '',
               posterUrl: '',
@@ -258,7 +259,7 @@ export default function PlayerPage() {
     }
     prepare();
     return () => { cancelled = true; };
-  }, [source, parsers, parserId, qualityQn]);
+  }, [source, parsers, parserId, qualityKey]);
 
   function changeSource(nextSourceId) {
     if (String(nextSourceId) === String(sourceId)) return;
@@ -343,12 +344,12 @@ export default function PlayerPage() {
     localStorage.setItem('screening.parserId', String(nextId));
   }
 
-  function changeQuality(nextQn) {
+  function changeQuality(nextKey) {
     const video = videoRef.current;
     seekOnLoadRef.current = Number.isFinite(video?.currentTime) ? video.currentTime : 0;
     resumedRef.current = false;
     lastSaved.current = 0;
-    setQualityQn(Number(nextQn));
+    setQualityKey(String(nextKey));
   }
 
   function changeSpeed(value) {
@@ -371,7 +372,7 @@ export default function PlayerPage() {
           <div className="video-shell">
             {source?.platform === 'direct' || stream ? (
               <video
-                key={`${source.id}:${stream ? stream.currentQn : 'direct'}`}
+                key={`${source.id}:${stream ? stream.currentKey : 'direct'}`}
                 ref={videoRef}
                 src={stream && source.platform !== 'direct' ? stream.src : source.url}
                 controls
@@ -460,8 +461,8 @@ export default function PlayerPage() {
           <div className="player-controls-panel">
             <label><span>片源</span><select value={sourceId} onChange={(e) => changeSource(e.target.value)}>{data.sources.map((item) => <option key={item.id} value={item.id}>{PLATFORM_LABELS[item.platform]} · {item.quality || item.groupName || `来源 #${item.id}`}</option>)}</select></label>
             <label><span>字幕</span><select value={subtitleId} onChange={(e) => setSubtitleId(e.target.value)} disabled={!playableSubtitles.length}><option value="">不加载字幕</option>{playableSubtitles.map((item) => <option key={item.id} value={item.id}>{item.groupName || '字幕'} · {item.variant === 'traditional' ? '繁体' : '简体'} · {item.format.toUpperCase()}</option>)}</select></label>
-            {stream && stream.qualities.length > 0 && (
-              <label><span>清晰度</span><select value={String(stream.currentQn)} onChange={(e) => changeQuality(e.target.value)}>{stream.qualities.map((item) => <option key={item.qn} value={String(item.qn)}>{item.label}</option>)}</select></label>
+            {stream && stream.qualities.length > 1 && (
+              <label><span>清晰度</span><select value={String(stream.currentKey)} onChange={(e) => changeQuality(e.target.value)}>{stream.qualities.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}</select></label>
             )}
             <label><span>倍速</span><select value={speed} onChange={(e) => changeSpeed(e.target.value)} disabled={source?.platform !== 'direct' && !stream}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
             {source && <a href={source.url} target="_blank" rel="noreferrer" className="button button-ghost"><ExternalLink size={16} />外部打开</a>}
