@@ -46,6 +46,7 @@ export default function PlayerPage() {
   const [netdiskFid, setNetdiskFid] = useState('');
   const [netdiskQueryFid, setNetdiskQueryFid] = useState('');
   const [netdiskLoading, setNetdiskLoading] = useState(false);
+  const [netdiskProgress, setNetdiskProgress] = useState([]);
 
   const rememberPosition = useCallback(() => {
     const video = videoRef.current;
@@ -66,6 +67,7 @@ export default function PlayerPage() {
       status: current.episode.progress.status === 'watched' ? 'watched' : 'watching',
       lastSourceId: current.source.id,
       lastSubtitleId: current.subtitle?.id || null,
+      ...(current.netdiskFid ? { netdiskFid: current.netdiskFid } : {}),
     });
     fetch(`/api/progress/episodes/${current.episode.id}`, {
       method: 'PUT', credentials: 'same-origin', keepalive: true,
@@ -82,7 +84,14 @@ export default function PlayerPage() {
       const preferred = result.sources.find((source) => String(source.id) === String(searchParams.get('source')))
         || result.sources.find((source) => source.id === result.episode.progress.lastSourceId)
         || direct[0] || result.sources[0];
-      if (preferred) setSourceId(String(preferred.id));
+      if (preferred) {
+        setSourceId(String(preferred.id));
+        if (preferred.id === result.episode.progress.lastSourceId && result.episode.progress.lastNetdiskFid) {
+          setNetdiskQueryFid(result.episode.progress.lastNetdiskFid);
+          setNetdiskFid(result.episode.progress.lastNetdiskFid);
+        }
+      }
+      setNetdiskProgress(result.netdiskProgress || []);
       const defaultSubtitle = result.subtitles.find((sub) => sub.id === result.episode.progress.lastSubtitleId)
         || result.subtitles.find((sub) => sub.isDefault && sub.hasFile && ['srt', 'vtt'].includes(sub.format))
         || result.subtitles.find((sub) => sub.hasFile && ['srt', 'vtt'].includes(sub.format));
@@ -100,6 +109,9 @@ export default function PlayerPage() {
       setError('');
       lastSaved.current = 0;
       playbackRef.current = null;
+      setNetdiskQueryFid('');
+      setNetdiskFid('');
+      setNetdiskProgress([]);
     }
     load();
   }, [episodeId]); // 仅在路由分集变化时刷新；flushProgress 使用稳定的播放引用。
@@ -137,8 +149,8 @@ export default function PlayerPage() {
   const subtitle = data?.subtitles.find((item) => String(item.id) === String(subtitleId));
 
   useEffect(() => {
-    playbackRef.current = { ...playbackRef.current, episode, source, subtitle, stream: Boolean(stream) };
-  }, [episode, source, subtitle, stream]);
+    playbackRef.current = { ...playbackRef.current, episode, source, subtitle, stream: Boolean(stream), netdiskFid: isNetdiskSource ? netdiskFid : '' };
+  }, [episode, source, subtitle, stream, netdiskFid, isNetdiskSource]);
 
   useEffect(() => {
     if (!episode || !source || source.platform === 'direct') return;
@@ -175,9 +187,22 @@ export default function PlayerPage() {
           status: position > 0 ? 'watching' : current.episode.progress.status,
           lastSourceId: current.source.id,
           lastSubtitleId: current.subtitle?.id || null,
+          ...(current.netdiskFid ? { netdiskFid: current.netdiskFid } : {}),
         },
       });
       setEpisode((old) => old?.id === result.episode.id ? result.episode : old);
+      if (current.netdiskFid) {
+        setNetdiskProgress((old) => {
+          const rest = old.filter((item) => !(item.sourceId === current.source.id && item.fid === current.netdiskFid));
+          return [...rest, {
+            sourceId: current.source.id,
+            fid: current.netdiskFid,
+            positionSeconds: position,
+            durationSeconds: duration,
+            updatedAt: new Date().toISOString(),
+          }];
+        });
+      }
     } catch (err) {
       if (final) toast(`进度保存失败：${err.message}`, 'error');
     } finally { setSaving(false); }
@@ -196,9 +221,9 @@ export default function PlayerPage() {
     setQualityKey(null);
     setManualMinutes('');
     setNetdisk(null);
-    setNetdiskFid('');
-    setNetdiskQueryFid('');
     setNetdiskLoading(false);
+    // 注意：不要在这里清空 netdiskQueryFid。
+    // 首次加载恢复上次选择的文件时，sourceId 也会变化，清空会覆盖恢复值。
   }, [sourceId]);
 
   useEffect(() => {
@@ -305,12 +330,28 @@ export default function PlayerPage() {
     rememberPosition();
     flushProgress();
     lastSaved.current = 0;
+    setNetdisk(null);
+    setNetdiskFid('');
+    setNetdiskQueryFid('');
     setSourceId(String(nextSourceId));
   }
 
   function onLoadedMetadata() {
     const video = videoRef.current;
     if (!video || !episode) return;
+    let savedPosition = episode.progress.positionSeconds;
+    let savedDuration = episode.progress.durationSeconds;
+    if (isNetdiskSource && netdiskFid) {
+      const perFile = netdiskProgress.find((item) => item.sourceId === source?.id && item.fid === netdiskFid);
+      if (perFile) {
+        savedPosition = perFile.positionSeconds;
+        savedDuration = perFile.durationSeconds;
+      } else {
+        // 新选择的网盘文件不能继承上一个文件的播放位置。
+        savedPosition = 0;
+        savedDuration = 0;
+      }
+    }
     if (seekOnLoadRef.current > 0) {
       const target = seekOnLoadRef.current;
       seekOnLoadRef.current = 0;
@@ -320,10 +361,9 @@ export default function PlayerPage() {
     }
     if (resumedRef.current) return;
     resumedRef.current = true;
-    const position = episode.progress.positionSeconds;
-    if (position > 5 && (!episode.progress.durationSeconds || position < episode.progress.durationSeconds * 0.95)) {
-      video.currentTime = position;
-      toast(`已从 ${formatSeconds(position)} 继续`);
+    if (savedPosition > 5 && (!savedDuration || savedPosition < savedDuration * 0.95)) {
+      video.currentTime = savedPosition;
+      toast(`已从 ${formatSeconds(savedPosition)} 继续`);
     }
   }
 

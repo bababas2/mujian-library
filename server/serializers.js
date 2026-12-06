@@ -58,12 +58,13 @@ export function mapEpisode(row) {
       positionSeconds: Number(row.position_seconds || 0),
       durationSeconds: Number(row.duration_seconds || 0),
       lastSourceId: row.last_source_id ? Number(row.last_source_id) : null,
+      lastNetdiskFid: row.last_netdisk_fid || '',
       lastSubtitleId: row.last_subtitle_id ? Number(row.last_subtitle_id) : null,
       manuallyCompleted: Boolean(row.manually_completed),
       updatedAt: row.progress_updated_at,
     } : {
       status: 'unwatched', positionSeconds: 0, durationSeconds: 0,
-      lastSourceId: null, lastSubtitleId: null, manuallyCompleted: false, updatedAt: null,
+      lastSourceId: null, lastNetdiskFid: '', lastSubtitleId: null, manuallyCompleted: false, updatedAt: null,
     },
   };
 }
@@ -169,7 +170,7 @@ export const titleSelect = `
 export function episodeSelect(userId) {
   return `
     SELECT e.*, t.name AS title_name, t.kind AS title_kind, t.poster_url, t.airing_status,
-      p.status, p.position_seconds, p.duration_seconds, p.last_source_id,
+      p.status, p.position_seconds, p.duration_seconds, p.last_source_id, p.last_netdisk_fid,
       p.last_subtitle_id, p.manually_completed, p.updated_at AS progress_updated_at
     FROM episodes e
     JOIN titles t ON t.id = e.title_id

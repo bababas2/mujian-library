@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS progress (
   position_seconds REAL NOT NULL DEFAULT 0,
   duration_seconds REAL NOT NULL DEFAULT 0,
   last_source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+  last_netdisk_fid TEXT NOT NULL DEFAULT '',
   last_subtitle_id INTEGER REFERENCES subtitles(id) ON DELETE SET NULL,
   manually_completed INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
@@ -194,6 +195,27 @@ CREATE TABLE IF NOT EXISTS parsers (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_parsers_enabled ON parsers(enabled, sort_order);
+`);
+
+// 旧库增量迁移：记住用户在多文件网盘分享中最后选择的文件。
+const progressColumns = db.prepare('PRAGMA table_info(progress)').all();
+if (!progressColumns.some((column) => column.name === 'last_netdisk_fid')) {
+  db.exec("ALTER TABLE progress ADD COLUMN last_netdisk_fid TEXT NOT NULL DEFAULT ''");
+}
+
+// 多文件网盘分享按“用户 + 来源 + 文件”分别记住播放位置。
+db.exec(`
+CREATE TABLE IF NOT EXISTS netdisk_progress (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  fid TEXT NOT NULL,
+  position_seconds REAL NOT NULL DEFAULT 0,
+  duration_seconds REAL NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(user_id, source_id, fid)
+);
+CREATE INDEX IF NOT EXISTS idx_netdisk_progress_episode ON netdisk_progress(user_id, episode_id);
 `);
 
 export function nowIso() {

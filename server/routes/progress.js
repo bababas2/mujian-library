@@ -43,22 +43,34 @@ router.put('/episodes/:id', (req, res) => {
   }
   const sourceId = req.body.lastSourceId === undefined ? existing?.last_source_id || null : episodeSourceValid(episodeId, req.body.lastSourceId);
   const subtitleId = req.body.lastSubtitleId === undefined ? existing?.last_subtitle_id || null : episodeSubtitleValid(episodeId, req.body.lastSubtitleId);
+  const netdiskFid = String(req.body.netdiskFid || '').slice(0, 128);
+  const timestamp = nowIso();
+  if (netdiskFid && !sourceId) throw new HttpError(400, '记录网盘播放位置时缺少来源');
+  if (netdiskFid && sourceId) {
+    db.prepare(`
+      INSERT INTO netdisk_progress (user_id, episode_id, source_id, fid, position_seconds, duration_seconds, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(user_id, source_id, fid) DO UPDATE SET
+        episode_id = excluded.episode_id, position_seconds = excluded.position_seconds,
+        duration_seconds = excluded.duration_seconds, updated_at = excluded.updated_at
+    `).run(req.user.id, episodeId, sourceId, netdiskFid, position, duration, timestamp);
+  }
   if (duration > 0 && position / duration >= 0.9 && status !== 'unwatched') {
     status = 'watched';
   } else if (status === 'watching' && duration > 0 && position / duration < 0.9) {
     status = 'watching';
   }
-  const timestamp = nowIso();
   db.prepare(`
     INSERT INTO progress (user_id, episode_id, status, position_seconds, duration_seconds,
-      last_source_id, last_subtitle_id, manually_completed, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      last_source_id, last_netdisk_fid, last_subtitle_id, manually_completed, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(user_id, episode_id) DO UPDATE SET
       status = excluded.status, position_seconds = excluded.position_seconds,
       duration_seconds = excluded.duration_seconds, last_source_id = excluded.last_source_id,
+      last_netdisk_fid = CASE WHEN excluded.last_netdisk_fid = '' THEN progress.last_netdisk_fid ELSE excluded.last_netdisk_fid END,
       last_subtitle_id = excluded.last_subtitle_id,
       manually_completed = excluded.manually_completed, updated_at = excluded.updated_at
-  `).run(req.user.id, episodeId, status, position, duration, sourceId, subtitleId, manuallyCompleted ? 1 : Number(existing?.manually_completed || 0), timestamp);
+  `).run(req.user.id, episodeId, status, position, duration, sourceId, netdiskFid || existing?.last_netdisk_fid || '', subtitleId, manuallyCompleted ? 1 : Number(existing?.manually_completed || 0), timestamp);
   syncTitleStatus(req.user.id, episode.title_id);
   const row = db.prepare(`${episodeSelect(req.user.id)} WHERE e.id = ?`).get(episodeId);
   res.json({ episode: mapEpisode(row) });
@@ -71,11 +83,19 @@ router.get('/player/:episodeId', (req, res) => {
   const sources = db.prepare(`${sourceSelect} WHERE s.episode_id = ? ORDER BY s.status = 'dead', s.created_at DESC`).all(episodeId);
   const subtitles = db.prepare(`${subtitleSelect} WHERE sub.episode_id = ? ORDER BY sub.is_default DESC, sub.created_at DESC`).all(episodeId);
   const episodes = db.prepare(`${episodeSelect(req.user.id)} WHERE e.title_id = ? ORDER BY e.season_number, e.episode_number NULLS LAST, e.air_date, e.id`).all(episode.title_id);
+  const netdiskProgress = db.prepare('SELECT source_id, fid, position_seconds, duration_seconds, updated_at FROM netdisk_progress WHERE user_id = ? AND episode_id = ?').all(req.user.id, episodeId);
   res.json({
     episode: mapEpisode(episode),
     sources: sources.map(mapSource),
     subtitles: subtitles.map(mapSubtitle),
     episodes: episodes.map(mapEpisode),
+    netdiskProgress: netdiskProgress.map((row) => ({
+      sourceId: Number(row.source_id),
+      fid: row.fid,
+      positionSeconds: Number(row.position_seconds || 0),
+      durationSeconds: Number(row.duration_seconds || 0),
+      updatedAt: row.updated_at,
+    })),
   });
 });
 
