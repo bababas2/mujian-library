@@ -46,7 +46,7 @@ function parseBilibili(url) {
   };
 }
 
-async function resolveShortLink(start) {
+async function resolveShortLink(start, allowedHosts = BILIBILI_HOSTS) {
   let current = start;
   for (let hop = 0; hop < 3; hop += 1) {
     const response = await fetch(current, { redirect: 'manual', signal: AbortSignal.timeout(5000) });
@@ -60,7 +60,7 @@ async function resolveShortLink(start) {
     } catch {
       return null;
     }
-    if (next.protocol !== 'https:' || !BILIBILI_HOSTS.has(next.hostname.toLowerCase())) return null;
+    if (next.protocol !== 'https:' || !allowedHosts.has(next.hostname.toLowerCase())) return null;
     current = next.toString();
   }
   return null;
@@ -157,7 +157,152 @@ router.get('/bilibili', async (req, res) => {
 });
 
 router.get('/status', (_req, res) => {
-  res.json({ bilibiliCookie: Boolean(config.bilibiliCookie) });
+  res.json({ bilibiliCookie: Boolean(config.bilibiliCookie), weiboCookie: Boolean(config.weiboCookie) });
+});
+
+/* ------------------------------ 微博视频真实流 ------------------------------ */
+
+const WEIBO_HOSTS = new Set(['weibo.com', 'www.weibo.com', 'm.weibo.cn', 'weibo.cn', 'www.weibo.cn', 't.cn', 'video.weibo.com', 'tv.weibo.com']);
+const WEIBO_MOBILE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+const BID_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const WEIBO_URLS_KEYS = ['mp4_1080p_mp4', 'mp4_720p_mp4', 'mp4_hd_mp4', 'mp4_ld_mp4'];
+const WEIBO_STREAM_FIELDS = ['stream_url_hd', 'mp4_hd_url', 'stream_url', 'mp4_sd_url'];
+
+/** 微博网页版用 base62 的 bid 表示同一篇内容，这里换算回数字 mid。 */
+function weiboBidToMid(bid) {
+  const chunks = [];
+  for (let end = bid.length; end > 0; end -= 4) chunks.unshift(bid.slice(Math.max(0, end - 4), end));
+  let mid = '';
+  for (const chunk of chunks) {
+    let value = 0n;
+    for (const char of chunk) {
+      const index = BID_ALPHABET.indexOf(char);
+      if (index < 0) return null;
+      value = value * 62n + BigInt(index);
+    }
+    mid += String(value).padStart(7, '0');
+  }
+  const trimmed = mid.replace(/^0+/, '');
+  return /^\d+$/.test(trimmed) ? trimmed : null;
+}
+
+function parseWeibo(url) {
+  if (!WEIBO_HOSTS.has(url.hostname.toLowerCase())) return null;
+  let pathname = url.pathname;
+  try {
+    pathname = decodeURIComponent(url.pathname);
+  } catch {
+    // 保留原始路径
+  }
+  const oidMatch = pathname.match(/\/tv\/(?:show|v)\/([^/?#]+)/i);
+  const oid = oidMatch ? oidMatch[1] : url.searchParams.get('fid');
+  if (oid && /^\d+:[\w-]+$/.test(oid)) return { kind: 'oid', oid };
+  const midMatch = pathname.match(/\/(?:detail|status)\/(\d+)/i);
+  if (midMatch) return { kind: 'mid', mid: midMatch[1] };
+  const parts = pathname.split('/').filter(Boolean);
+  if (parts.length === 2 && /^\d+$/.test(parts[0]) && /^[0-9A-Za-z]{4,22}$/.test(parts[1])) {
+    const converted = weiboBidToMid(parts[1]);
+    if (converted) return { kind: 'mid', mid: converted };
+  }
+  return null;
+}
+
+function pickWeiboStream(info) {
+  if (!info || typeof info !== 'object') return null;
+  const candidates = [];
+  const urls = info.urls && typeof info.urls === 'object' ? info.urls : {};
+  for (const key of WEIBO_URLS_KEYS) {
+    if (typeof urls[key] === 'string') candidates.push(urls[key]);
+  }
+  const playback = Array.isArray(info.playback_list) ? info.playback_list : [];
+  for (const item of playback) {
+    if (typeof item?.play_info?.url === 'string') candidates.push(item.play_info.url);
+  }
+  for (const field of WEIBO_STREAM_FIELDS) {
+    if (typeof info[field] === 'string') candidates.push(info[field]);
+  }
+  const picked = candidates.map((value) => value.trim()).find((value) => /^https?:\/\/\S+$/i.test(value));
+  return picked || null;
+}
+
+function weiboDuration(info) {
+  const value = Number(info?.duration ?? info?.duration_time);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function weiboXsrf(cookie) {
+  const match = /(?:^|;\s*)x-xsrf-token=([^;]+)/i.exec(cookie || '');
+  if (!match) return '';
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+async function resolveWeiboByMid(mid) {
+  const base = config.weiboApiBase.replace(/\/+$/, '');
+  const result = await fetchJson(`${base}/statuses/show?id=${mid}`, {
+    userAgent: WEIBO_MOBILE_UA,
+    referer: `https://m.weibo.cn/detail/${mid}`,
+    cookie: config.weiboCookie,
+  });
+  const payload = result.ok ? result.data : null;
+  if (!payload || Number(payload.ok) !== 1 || !payload.data) {
+    return { error: payload?.msg || payload?.message || '微博接口没有返回这条内容（可能需要配置 WEIBO_COOKIE）' };
+  }
+  const info = payload.data.page_info?.media_info;
+  const rawStreamUrl = pickWeiboStream(info);
+  if (!rawStreamUrl) return { error: '这条微博里没有可解析的视频' };
+  return { rawStreamUrl, durationSeconds: weiboDuration(info) };
+}
+
+async function resolveWeiboByOid(oid) {
+  const page = `/tv/show/${oid}`;
+  const data = JSON.stringify({ Component_Play_Playinfo: { oid } });
+  const result = await fetchJson(
+    `https://weibo.com/tv/api/component?page=${encodeURIComponent(page)}&data=${encodeURIComponent(data)}`,
+    {
+      userAgent: BROWSER_UA,
+      referer: `https://weibo.com${page}`,
+      cookie: config.weiboCookie,
+      xsrf: weiboXsrf(config.weiboCookie),
+    },
+  );
+  const info = result.ok ? result.data?.data?.Component_Play_Playinfo : null;
+  const rawStreamUrl = pickWeiboStream(info);
+  if (rawStreamUrl) return { rawStreamUrl, durationSeconds: weiboDuration(info) };
+  const mid = info?.mid ? String(info.mid) : '';
+  if (/^\d+$/.test(mid)) return resolveWeiboByMid(mid);
+  return { error: '微博视频组件接口没有返回播放地址（可能需要配置 WEIBO_COOKIE）' };
+}
+
+router.get('/weibo', async (req, res) => {
+  const message = '链接不是可解析的微博视频';
+  let url = parseInputUrl(req.query.url, message);
+  if (url.protocol !== 'https:') throw new HttpError(400, message);
+  if (url.hostname.toLowerCase() === 't.cn') {
+    const resolved = await resolveShortLink(url.toString(), WEIBO_HOSTS).catch(() => null);
+    if (!resolved) throw new HttpError(502, '短链解析失败');
+    url = new URL(resolved);
+  }
+  const parsed = parseWeibo(url);
+  if (!parsed) throw new HttpError(400, message);
+  const cacheKey = `weibo:${parsed.kind}:${parsed.kind === 'oid' ? parsed.oid : parsed.mid}`;
+  const cached = readStreamCache(cacheKey);
+  if (cached) return res.json(cached);
+  const resolved = parsed.kind === 'oid' ? await resolveWeiboByOid(parsed.oid) : await resolveWeiboByMid(parsed.mid);
+  if (!resolved.rawStreamUrl) {
+    return res.json({ supported: false, mode: 'embed', message: resolved.error });
+  }
+  const payload = {
+    supported: true,
+    mode: 'stream',
+    streamUrl: `/api/proxy/stream?token=${encodeURIComponent(signStreamUrl(resolved.rawStreamUrl))}`,
+    duration: resolved.durationSeconds,
+  };
+  writeStreamCache(cacheKey, payload);
+  res.json(payload);
 });
 
 /* -------------------------------- 豆瓣识别 -------------------------------- */
@@ -185,14 +330,15 @@ function writeCache(id, payload) {
   doubanCache.set(id, { at: Date.now(), payload });
 }
 
-async function fetchJson(url, { referer, cookie } = {}) {
+async function fetchJson(url, { referer, cookie, userAgent, xsrf } = {}) {
   try {
     const response = await fetch(url, {
       headers: {
-        'User-Agent': BROWSER_UA,
+        'User-Agent': userAgent || BROWSER_UA,
         Accept: 'application/json, text/plain, */*',
         ...(referer ? { Referer: referer } : {}),
         ...(cookie ? { Cookie: cookie } : {}),
+        ...(xsrf ? { 'X-XSRF-TOKEN': xsrf } : {}),
       },
       signal: AbortSignal.timeout(8000),
     });

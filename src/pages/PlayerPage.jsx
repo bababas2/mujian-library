@@ -225,6 +225,29 @@ export default function PlayerPage() {
         }
         return;
       }
+      if (source.platform === 'weibo') {
+        try {
+          const result = await api(`/lookup/weibo?url=${encodeURIComponent(source.url)}`);
+          if (cancelled) return;
+          if (result.supported && result.streamUrl) {
+            setStream({
+              src: result.streamUrl,
+              qualities: [],
+              currentQn: null,
+              durationSeconds: result.duration ?? null,
+              videoTitle: '',
+              posterUrl: '',
+            });
+            setEmbed(null);
+            setEmbedNote('');
+            return;
+          }
+          setStream(null);
+          setEmbedNote(result.message || '微博解析失败');
+        } catch (err) {
+          if (!cancelled) setEmbedNote(err.message);
+        }
+      }
       if (!EMBED_PLATFORMS.includes(source.platform)) return;
       const parser = parsers.find((item) => String(item.id) === String(parserId)) || parsers[0];
       if (!parser) {
@@ -346,7 +369,7 @@ export default function PlayerPage() {
       <div className="player-layout">
         <div className="player-main">
           <div className="video-shell">
-            {source?.platform === 'direct' || (stream && source?.platform === 'bilibili') ? (
+            {source?.platform === 'direct' || stream ? (
               <video
                 key={`${source.id}:${stream ? stream.currentQn : 'direct'}`}
                 ref={videoRef}
@@ -408,8 +431,12 @@ export default function PlayerPage() {
             </div>
           )}
 
-          {stream && source?.platform === 'bilibili' && (
-            <p className="subtitle-support-note">B 站真实流播放：已使用本机配置的 Cookie，可切换清晰度，进度自动保存。</p>
+          {stream && source?.platform !== 'direct' && (
+            <p className="subtitle-support-note">
+              {source.platform === 'bilibili'
+                ? 'B 站真实流播放：已使用本机配置的 Cookie，可切换清晰度，进度自动保存。'
+                : '微博真实流播放：进度自动保存，可叠加本站字幕。'}
+            </p>
           )}
 
           {source && source.platform !== 'direct' && !stream && (

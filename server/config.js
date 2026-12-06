@@ -43,6 +43,9 @@ export const config = {
   // B 站登录 Cookie（SESSDATA 值或整段 Cookie）。配置后 B 站来源改用真实流播放并可切换清晰度。
   bilibiliCookie: (process.env.BILIBILI_COOKIE || '').trim(),
   bilibiliApiBase: (process.env.BILIBILI_API_BASE || 'https://api.bilibili.com').trim(),
-  // 额外允许代理的流媒体域名（逗号分隔），默认只允许 B 站视频 CDN。
+  // 额外允许代理的流媒体域名（逗号分隔），默认只允许 B 站与微博的视频 CDN。
   streamProxyAllowHosts: listEnv(process.env.STREAM_PROXY_ALLOW_HOSTS),
+  // 微博登录 Cookie（整段 Cookie，可选）。配置后微博视频解析在公开接口失败时会带上 Cookie 重试。
+  weiboCookie: (process.env.WEIBO_COOKIE || '').trim(),
+  weiboApiBase: (process.env.WEIBO_API_BASE || 'https://m.weibo.cn').trim(),
 };

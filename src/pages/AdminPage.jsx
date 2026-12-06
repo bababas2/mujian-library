@@ -186,6 +186,7 @@ export default function AdminPage() {
         )}
         <p className="form-hint">第三方解析服务会看到来源链接与访问者 IP，请优先使用 https 接口；解析结果只在播放时实时使用，不会保存到数据库。</p>
         <p className="form-hint">B 站 Cookie：{cookieStatus.bilibiliCookie ? '已配置（B 站来源使用真实流，可在播放页切换清晰度）' : '未配置（B 站只能使用官方内嵌播放器，清晰度受限）'}。在本机 .env 设置 BILIBILI_COOKIE 后重启服务生效。</p>
+        <p className="form-hint">微博 Cookie：{cookieStatus.weiboCookie ? '已配置（公开接口失败时自动带上 Cookie 重试）' : '未配置（仅使用微博公开接口，部分视频可能解析失败）'}。在本机 .env 设置 WEIBO_COOKIE 后重启服务生效。</p>
       </section>
 
       <section className="form-card activity-card">

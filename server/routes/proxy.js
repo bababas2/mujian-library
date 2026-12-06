@@ -1,7 +1,6 @@
 import express from 'express';
 import { HttpError } from '../auth.js';
-import { config } from '../config.js';
-import { streamUrlAllowed, verifyStreamToken } from '../stream.js';
+import { streamUpstreamContext, streamUrlAllowed, verifyStreamToken } from '../stream.js';
 
 const router = express.Router();
 
@@ -18,14 +17,15 @@ router.get('/stream', async (req, res) => {
   if (!target) throw new HttpError(403, '播放地址已过期，请重新打开播放页');
   if (!streamUrlAllowed(target)) throw new HttpError(403, '不允许代理该地址');
 
+  const upstreamContext = streamUpstreamContext(target);
   const headers = {
     'User-Agent': BROWSER_UA,
-    Referer: 'https://www.bilibili.com/',
+    Referer: upstreamContext.referer,
     Accept: '*/*',
   };
   if (req.headers.range) headers.Range = req.headers.range;
   if (req.headers['if-range']) headers['If-Range'] = req.headers['if-range'];
-  if (config.bilibiliCookie) headers.Cookie = config.bilibiliCookie;
+  if (upstreamContext.cookie) headers.Cookie = upstreamContext.cookie;
 
   let upstream;
   try {
