@@ -48,4 +48,9 @@ export const config = {
   // 微博登录 Cookie（整段 Cookie，可选）。配置后微博视频解析在公开接口失败时会带上 Cookie 重试。
   weiboCookie: (process.env.WEIBO_COOKIE || '').trim(),
   weiboApiBase: (process.env.WEIBO_API_BASE || 'https://m.weibo.cn').trim(),
+  // 夸克 / UC 网盘登录 Cookie（整段 Cookie）。分享列表可匿名读取，取下载直链必须登录态。
+  quarkCookie: (process.env.QUARK_COOKIE || '').trim(),
+  ucCookie: (process.env.UC_COOKIE || '').trim(),
+  quarkApiBase: (process.env.QUARK_API_BASE || 'https://drive-pc.quark.cn').trim(),
+  ucApiBase: (process.env.UC_API_BASE || 'https://pc-api.uc.cn').trim(),
 };

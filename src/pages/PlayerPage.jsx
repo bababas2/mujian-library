@@ -9,7 +9,7 @@ import { useToast } from '../context/ToastContext.jsx';
 import Spinner from '../components/Spinner.jsx';
 import EmptyState from '../components/EmptyState.jsx';
 import { SourceStatusBadge } from '../components/StatusBadge.jsx';
-import { episodeFullLabel, formatSeconds } from '../lib/format.js';
+import { episodeFullLabel, formatSeconds, formatFileSize } from '../lib/format.js';
 import { EMBED_PLATFORMS, PLATFORM_LABELS, buildParserSrc } from '../lib/constants.js';
 
 export default function PlayerPage() {
@@ -42,6 +42,10 @@ export default function PlayerPage() {
   const [qualityKey, setQualityKey] = useState(null);
   const [embedNote, setEmbedNote] = useState('');
   const seekOnLoadRef = useRef(0);
+  const [netdisk, setNetdisk] = useState(null);
+  const [netdiskFid, setNetdiskFid] = useState('');
+  const [netdiskQueryFid, setNetdiskQueryFid] = useState('');
+  const [netdiskLoading, setNetdiskLoading] = useState(false);
 
   const rememberPosition = useCallback(() => {
     const video = videoRef.current;
@@ -76,7 +80,7 @@ export default function PlayerPage() {
       setEpisode(result.episode);
       const direct = result.sources.filter((source) => source.platform === 'direct');
       const preferred = result.sources.find((source) => String(source.id) === String(searchParams.get('source')))
-        || result.sources.find((source) => source.id === result.episode.progress.lastSourceId && source.platform === 'direct')
+        || result.sources.find((source) => source.id === result.episode.progress.lastSourceId)
         || direct[0] || result.sources[0];
       if (preferred) setSourceId(String(preferred.id));
       const defaultSubtitle = result.subtitles.find((sub) => sub.id === result.episode.progress.lastSubtitleId)
@@ -127,6 +131,8 @@ export default function PlayerPage() {
   }, []);
 
   const source = data?.sources.find((item) => String(item.id) === String(sourceId));
+  const isNetdiskSource = source?.platform === 'netdisk'
+    || /^https:\/\/(pan\.quark\.cn|drive\.uc\.cn)\//i.test(source?.url || '');
   const playableSubtitles = data?.subtitles.filter((item) => item.hasFile && ['srt', 'vtt'].includes(item.format)) || [];
   const subtitle = data?.subtitles.find((item) => String(item.id) === String(subtitleId));
 
@@ -189,12 +195,45 @@ export default function PlayerPage() {
     setStream(null);
     setQualityKey(null);
     setManualMinutes('');
+    setNetdisk(null);
+    setNetdiskFid('');
+    setNetdiskQueryFid('');
+    setNetdiskLoading(false);
   }, [sourceId]);
 
   useEffect(() => {
     if (!source) return undefined;
     let cancelled = false;
     async function prepare() {
+      if (isNetdiskSource) {
+        setNetdiskLoading(true);
+        try {
+          const fidQuery = netdiskQueryFid ? `&fid=${encodeURIComponent(netdiskQueryFid)}` : '';
+          const pwdQuery = source.extractCode ? `&pwd=${encodeURIComponent(source.extractCode)}` : '';
+          const result = await api(`/lookup/netdisk?url=${encodeURIComponent(source.url)}${fidQuery}${pwdQuery}`);
+          if (cancelled) return;
+          setNetdisk(result);
+          setNetdiskFid(result.selectedFid || '');
+          if (result.streamUrl) {
+            setStream({ src: result.streamUrl, qualities: [], currentKey: 'original', durationSeconds: null });
+            setEmbed(null);
+            setEmbedNote('');
+            setPlayerError('');
+          } else {
+            setStream(null);
+            setEmbedNote(result.playError || '暂时无法获取网盘播放地址');
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setNetdisk(null);
+            setStream(null);
+            setEmbedError(err.message);
+          }
+        } finally {
+          if (!cancelled) setNetdiskLoading(false);
+        }
+        return;
+      }
       if (source.platform === 'bilibili') {
         try {
           const query = qualityKey ? `&qn=${encodeURIComponent(qualityKey)}` : '';
@@ -259,7 +298,7 @@ export default function PlayerPage() {
     }
     prepare();
     return () => { cancelled = true; };
-  }, [source, parsers, parserId, qualityKey]);
+  }, [source, parsers, parserId, qualityKey, netdiskQueryFid, isNetdiskSource]);
 
   function changeSource(nextSourceId) {
     if (String(nextSourceId) === String(sourceId)) return;
@@ -352,6 +391,19 @@ export default function PlayerPage() {
     setQualityKey(String(nextKey));
   }
 
+  function changeNetdiskFile(nextFid) {
+    if (String(nextFid) === String(netdiskFid)) return;
+    rememberPosition();
+    flushProgress();
+    seekOnLoadRef.current = 0;
+    resumedRef.current = false;
+    lastSaved.current = 0;
+    setPlayerError('');
+    setStream(null);
+    setNetdiskFid(String(nextFid));
+    setNetdiskQueryFid(String(nextFid));
+  }
+
   function changeSpeed(value) {
     const rate = Number(value);
     setSpeed(rate);
@@ -372,9 +424,9 @@ export default function PlayerPage() {
           <div className="video-shell">
             {source?.platform === 'direct' || stream ? (
               <video
-                key={`${source.id}:${stream ? stream.currentKey : 'direct'}`}
+                key={`${source.id}:${stream ? stream.currentKey : 'direct'}:${netdiskQueryFid || ''}`}
                 ref={videoRef}
-                src={stream && source.platform !== 'direct' ? stream.src : source.url}
+                src={stream ? stream.src : source.url}
                 controls
                 playsInline
                 onLoadedMetadata={onLoadedMetadata}
@@ -384,7 +436,9 @@ export default function PlayerPage() {
                 onError={() => setPlayerError(stream
                   ? (source.platform === 'bilibili'
                     ? 'B 站视频流加载失败：可能是 Cookie 已失效、地址过期或网络受限。可稍后重试，或改用原平台观看。'
-                    : '微博视频流加载失败：可能是地址过期、源被删除或网络受限。可稍后重试，或改用其他来源/原平台观看。')
+                    : isNetdiskSource
+                      ? '网盘视频加载失败：可能是 Cookie 失效、直链过期或该编码不被浏览器支持。可重新选择文件/稍后重试，或下载后用本地播放器观看。'
+                      : '微博视频流加载失败：可能是地址过期、源被删除或网络受限。可稍后重试，或改用其他来源/原平台观看。')
                   : '无法加载这个直链。可能是地址失效、跨域限制、需要登录，或视频编码不受浏览器支持。请尝试其他来源或在外部播放器中打开。')}
               >
                 {subtitle && <track key={subtitle.id} kind="subtitles" src={`/api/subtitles/${subtitle.id}/vtt`} srcLang={subtitle.language} label={`${subtitle.groupName || '字幕'} ${subtitle.variant === 'traditional' ? '繁体' : ''}`} default />}
@@ -403,7 +457,9 @@ export default function PlayerPage() {
               <div className="external-player-placeholder">
                 <span className="external-player-icon"><ExternalLink size={34} /></span>
                 <h2>{source ? `前往${PLATFORM_LABELS[source.platform]}观看` : '这一集还没有可用片源'}</h2>
-                <p>{source ? (mode === 'external' && embed ? '已切换到原平台观看，可随时切回站内观看。' : embedError || '站内解析暂时不可用，可以前往原平台观看。') : '添加微博、B站、网盘或直链后，就可以在这里观看。'}</p>
+                <p>{source ? (netdiskLoading
+                  ? '正在读取网盘分享文件…'
+                  : mode === 'external' && embed ? '已切换到原平台观看，可随时切回站内观看。' : embedError || embedNote || '站内解析暂时不可用，可以前往原平台观看。') : '添加微博、B站、网盘或直链后，就可以在这里观看。'}</p>
                 {source && <a href={source.url} target="_blank" rel="noreferrer" className="button button-primary button-large">打开原平台<ExternalLink size={18} /></a>}
                 {!source && <Link to={`/titles/${episode.titleId}`} className="button button-primary">去添加片源</Link>}
               </div>
@@ -411,7 +467,7 @@ export default function PlayerPage() {
             {playerError && <div className="player-error"><Unlink2 size={18} /><p>{playerError}</p><a href={source.url} target="_blank" rel="noreferrer" className="button button-secondary button-small">外部打开</a><button className="icon-button subtle" onClick={() => setPlayerError('')}>×</button></div>}
           </div>
 
-          {source && source.platform !== 'direct' && !stream && (
+          {source && source.platform !== 'direct' && !stream && !isNetdiskSource && (
             <div className="embed-toolbar">
               <div className="segmented-control">
                 <button className={mode === 'embed' ? 'active' : ''} onClick={() => setMode('embed')} disabled={!embed}>站内观看</button>
@@ -438,11 +494,30 @@ export default function PlayerPage() {
             <p className="subtitle-support-note">
               {source.platform === 'bilibili'
                 ? 'B 站真实流播放：已使用本机配置的 Cookie，可切换清晰度，进度自动保存。'
-                : '微博真实流播放：进度自动保存，可叠加本站字幕。'}
+                : isNetdiskSource
+                  ? `${netdisk?.providerLabel || '网盘'}原画播放：直链有时效，失效后重新打开本页即可；进度自动保存，可叠加本站字幕。`
+                  : '微博真实流播放：进度自动保存，可叠加本站字幕。'}
             </p>
           )}
 
-          {source && source.platform !== 'direct' && !stream && (
+          {isNetdiskSource && netdisk && (
+            <div className="netdisk-file-bar">
+              <label>
+                <span>网盘文件</span>
+                <select value={netdiskFid} onChange={(e) => changeNetdiskFile(e.target.value)} disabled={netdiskLoading || !netdisk.files.length}>
+                  {netdisk.files.map((file) => (
+                    <option key={file.fid} value={file.fid}>
+                      {file.path ? `${file.path} / ` : ''}{file.name}{file.size ? `（${formatFileSize(file.size)}）` : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {netdisk.truncated && <span className="muted">文件较多，仅扫描了部分目录，可直接选择已列出的文件。</span>}
+              {!stream && netdisk.playError && <span className="netdisk-error-text">{netdisk.playError}</span>}
+            </div>
+          )}
+
+          {source && source.platform !== 'direct' && !stream && !isNetdiskSource && (
             <form className="manual-progress" onSubmit={submitManualMinutes}>
               <span>手动记录进度</span>
               <input type="number" min="0" step="1" value={manualMinutes} onChange={(e) => setManualMinutes(e.target.value)} placeholder="分钟" aria-label="看到第几分钟" />

@@ -213,7 +213,7 @@ export default function TitleDetailPage() {
                       <span className="episode-name"><strong>{item.title || episodeFullLabel(item, title.kind)}</strong><small>{[item.airDate && formatDate(item.airDate), item.duration ? `${item.duration} 分钟` : '', item.progress.positionSeconds > 0 && item.progress.status === 'watching' ? `看到 ${formatSeconds(item.progress.positionSeconds)}` : ''].filter(Boolean).join(' · ') || '暂无播出信息'}</small></span>
                     </button>
                     <span className="episode-counts">{sources.filter((source) => source.episodeId === item.id).length ? `${sources.filter((source) => source.episodeId === item.id).length} 源` : ''}{subtitles.filter((subtitle) => subtitle.episodeId === item.id).length ? ` · ${subtitles.filter((subtitle) => subtitle.episodeId === item.id).length} 字幕` : ''}</span>
-                    {item.progress.lastSourceId && sources.some((source) => source.id === item.progress.lastSourceId && source.platform !== 'netdisk') && <Link to={`/watch/${item.id}?source=${item.progress.lastSourceId}`} className="icon-button" title="继续播放"><CirclePlay size={18} /></Link>}
+                    {item.progress.lastSourceId && sources.some((source) => source.id === item.progress.lastSourceId) && <Link to={`/watch/${item.id}?source=${item.progress.lastSourceId}`} className="icon-button" title="继续播放"><CirclePlay size={18} /></Link>}
                     <button className="icon-button subtle" onClick={() => setEpisodeModal({ open: true, episode: item })} title="编辑分集"><Pencil size={15} /></button>
                     {user.role === 'admin' && <button className="icon-button subtle danger-hover" onClick={() => openDeleteTarget('episode', item)} title="删除分集"><Trash2 size={15} /></button>}
                   </div>
@@ -234,7 +234,7 @@ export default function TitleDetailPage() {
               </div>
 
               <section className="resource-section">
-                <SectionHeading title="播放来源" description="直链、B站和微博等来源可站内观看；网盘与失效来源请打开原平台" />
+                <SectionHeading title="播放来源" description="直链、B站、微博与夸克/UC 网盘可站内观看；失效或不支持的来源请打开原平台" />
                 {episodeSources.length === 0 ? <p className="inline-empty">这一集还没有片源。添加微博、B站、网盘或直链吧。</p> : (
                   <div className="source-list">
                     {episodeSources.map((source) => (
@@ -252,7 +252,7 @@ export default function TitleDetailPage() {
                         </div>
                         <div className="source-actions">
                           {source.platform === 'direct' && <Link to={`/watch/${episode.id}?source=${source.id}`} className="button button-primary button-small"><CirclePlay size={15} />站内播放</Link>}
-                          {source.platform !== 'direct' && source.platform !== 'netdisk' && <Link to={`/watch/${episode.id}?source=${source.id}`} className="button button-primary button-small"><CirclePlay size={15} />站内观看</Link>}
+                          {source.platform !== 'direct' && <Link to={`/watch/${episode.id}?source=${source.id}`} className="button button-primary button-small"><CirclePlay size={15} />站内观看</Link>}
                           <a href={source.url} target="_blank" rel="noreferrer" className="button button-secondary button-small">打开<ExternalLink size={14} /></a>
                           <CopyButton value={source.url} label="复制链接" className="button button-ghost button-small" />
                           <select className="status-select" value={source.status} onChange={(e) => quickSourceStatus(source, e.target.value)} aria-label="来源状态">

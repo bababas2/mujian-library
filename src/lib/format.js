@@ -24,6 +24,15 @@ export function formatRelative(value) {
   return formatDate(value);
 }
 
+export function formatFileSize(value) {
+  const bytes = Number(value);
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const index = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const size = bytes / 1024 ** index;
+  return `${size >= 100 || index === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[index]}`;
+}
+
 export function formatSeconds(value) {
   const seconds = Math.max(0, Math.floor(Number(value) || 0));
   if (!seconds) return '00:00';

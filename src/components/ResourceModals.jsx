@@ -121,7 +121,7 @@ export function SourceModal({ open, onClose, source, episode, episodes = [], ver
     } catch (err) { setError(err.message); } finally { setSaving(false); }
   }
 
-  return <Modal open={open} onClose={onClose} title={source ? '编辑片源' : '添加片源'} description="微博、B站和网盘链接会跳转原页面；直链可在站内尝试播放。" size="large" footer={<ModalFooter saving={saving} onClose={onClose} submitLabel={source ? '保存修改' : '添加片源'} />}>
+  return <Modal open={open} onClose={onClose} title={source ? '编辑片源' : '添加片源'} description="B站、微博和夸克/UC 网盘选择对应平台后可站内解析播放；其他平台可使用解析接口。" size="large" footer={<ModalFooter saving={saving} onClose={onClose} submitLabel={source ? '保存修改' : '添加片源'} />}>
     <form id="resource-form" className="form-grid" onSubmit={submit}>
       {!source && <Field label="所属分集" required className="span-2">
         <select value={selectedEpisode} onChange={(e) => { setSelectedEpisode(e.target.value); update('versionId', ''); }} required>

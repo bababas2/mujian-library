@@ -1,0 +1,440 @@
+import { config } from '../config.js';
+import { HttpError, optionalUrl } from '../auth.js';
+import { extraStreamHostAllowed, signStreamUrl } from '../stream.js';
+
+/**
+ * 夸克 / UC 分享解析：
+ * token（提取码）→ detail（逐层列目录）→ file/download（临时直链）。
+ * 列表可匿名访问；取下载直链需要账号 Cookie。解析结果只缓存在内存，不落库。
+ */
+
+const API_QUERY = {
+  quark: 'pr=ucpro&fr=pc',
+  uc: 'pr=UCBrowser&fr=pc',
+};
+
+const VIDEO_EXTENSIONS = new Set([
+  'mp4', 'm4v', 'mov', 'webm', 'mkv', 'ts', 'm2ts', 'avi', 'wmv', 'flv',
+  'f4v', 'rmvb', 'rm', 'mpg', 'mpeg', '3gp', 'asf',
+]);
+
+const PROVIDERS = {
+  quark: {
+    label: '夸克网盘',
+    shareHosts: ['pan.quark.cn'],
+    origin: 'https://pan.quark.cn',
+    referer: 'https://pan.quark.cn/',
+    apiBase: () => config.quarkApiBase,
+    cookie: () => config.quarkCookie,
+  },
+  uc: {
+    label: 'UC 网盘',
+    shareHosts: ['drive.uc.cn'],
+    origin: 'https://drive.uc.cn',
+    referer: 'https://drive.uc.cn/',
+    apiBase: () => config.ucApiBase,
+    cookie: () => config.ucCookie,
+  },
+};
+
+const NETDISK_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const REQUEST_TIMEOUT = 15000;
+const MAX_DEPTH = 3;
+const MAX_FOLDERS = 60;
+const MAX_ENTRIES = 800;
+const MAX_PAGE_SIZE = 100;
+const CACHE_TTL = 10 * 60 * 1000;
+const shareCache = new Map();
+
+function isVideo(fileName) {
+  const match = /\.([a-z0-9]{2,5})$/i.exec(String(fileName || ''));
+  return Boolean(match && VIDEO_EXTENSIONS.has(match[1].toLowerCase()));
+}
+
+function formatSize(value) {
+  const size = Number(value);
+  return Number.isFinite(size) && size > 0 ? size : 0;
+}
+
+/** 简单的 Cookie 罐：合并配置中的登录态与接口下发的访客/续期 Cookie。 */
+function createCookieJar(initial) {
+  const values = new Map();
+  for (const part of String(initial || '').split(';')) {
+    const index = part.indexOf('=');
+    if (index <= 0) continue;
+    const name = part.slice(0, index).trim();
+    const value = part.slice(index + 1).trim();
+    if (name) values.set(name, value);
+  }
+  return {
+    header() {
+      return [...values.entries()].map(([name, value]) => `${name}=${value}`).join('; ');
+    },
+    absorb(response) {
+      const list = typeof response.headers.getSetCookie === 'function'
+        ? response.headers.getSetCookie()
+        : [response.headers.get('set-cookie')].filter(Boolean);
+      for (const line of list) {
+        const first = String(line).split(';', 1)[0];
+        const index = first.indexOf('=');
+        if (index <= 0) continue;
+        values.set(first.slice(0, index).trim(), first.slice(index + 1).trim());
+      }
+    },
+  };
+}
+
+async function readJson(response) {
+  const text = await response.text();
+  let payload = null;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    throw new HttpError(502, '网盘接口返回了无法解析的内容');
+  }
+  return payload;
+}
+
+async function apiRequest(provider, pathname, options = {}) {
+  const profile = PROVIDERS[provider];
+  const base = profile.apiBase().replace(/\/+$/, '');
+  const url = new URL(`${base}/1/clouddrive${pathname}`);
+  const fixed = new URLSearchParams(API_QUERY[provider]);
+  for (const [key, value] of fixed) url.searchParams.set(key, value);
+  for (const [key, value] of Object.entries(options.query || {})) {
+    if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
+  }
+  const cookie = options.jar.header();
+  let response;
+  try {
+    response = await fetch(url, {
+      method: options.method || 'GET',
+      headers: {
+        Accept: 'application/json, text/plain, */*',
+        'Content-Type': 'application/json;charset=UTF-8',
+        'User-Agent': NETDISK_UA,
+        Origin: profile.origin,
+        Referer: profile.referer,
+        ...(cookie ? { Cookie: cookie } : {}),
+      },
+      ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT),
+    });
+  } catch {
+    throw new HttpError(502, `连接${profile.label}接口失败，请稍后重试`);
+  }
+  options.jar.absorb(response);
+  const payload = await readJson(response);
+  if (!response.ok || Number(payload.code) !== 0) {
+    const error = new Error(payload.message || `网盘接口返回 ${response.status}`);
+    error.code = Number(payload.code);
+    error.httpStatus = response.status;
+    throw error;
+  }
+  return payload;
+}
+
+export function parseNetdiskUrl(raw, fallbackPasscode = '') {
+  const value = optionalUrl(raw, '网盘链接');
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new HttpError(400, '网盘链接格式不正确');
+  }
+  if (url.protocol !== 'https:') throw new HttpError(400, '网盘链接必须是 https 地址');
+  const provider = Object.keys(PROVIDERS).find((key) => PROVIDERS[key].shareHosts.includes(url.hostname.toLowerCase()));
+  if (!provider) throw new HttpError(400, '目前只支持夸克网盘（pan.quark.cn）和 UC 网盘（drive.uc.cn）的分享链接');
+  let decodedPath = url.pathname;
+  try {
+    decodedPath = decodeURIComponent(url.pathname);
+  } catch {
+    // 保留原始路径继续匹配
+  }
+  const match = decodedPath.match(/^\/s\/([0-9A-Za-z_-]+)/);
+  if (!match) throw new HttpError(400, '无法识别分享 ID，请粘贴完整的 /s/ 分享链接');
+  const hashQuery = String(url.hash || '').replace(/^#/, '');
+  const hashParams = new URLSearchParams(hashQuery.includes('?') ? hashQuery.slice(hashQuery.indexOf('?') + 1) : '');
+  const passcode = url.searchParams.get('pwd')
+    || url.searchParams.get('passcode')
+    || url.searchParams.get('code')
+    || hashParams.get('pwd')
+    || hashParams.get('passcode')
+    || '';
+  return { provider, pwdId: match[1], passcode: (passcode || String(fallbackPasscode || '').trim()) };
+}
+
+function shareErrorMessage(provider, error) {
+  const message = String(error?.message || '').trim();
+  if (error?.code === 31001 || /require login|登录|登陆|cookie/i.test(message)) {
+    return `${PROVIDERS[provider].label}登录态无效或已过期，请管理员更新 Cookie 后重试`;
+  }
+  if (error?.code === 41008 || /提取码|passcode|password/i.test(message)) {
+    return '提取码不正确，请在来源链接后补上 ?pwd=提取码';
+  }
+  if (error?.code === 41004 || /expired|失效|过期|取消|删除/i.test(message)) {
+    return '分享链接已失效、过期或被取消';
+  }
+  if (error?.code === 41038) {
+    return '网盘拒绝了这个文件的下载请求，请尝试选择其他文件，或在原平台打开';
+  }
+  return message || '网盘接口暂时不可用';
+}
+
+async function getShareSession(parsed) {
+  const profile = PROVIDERS[parsed.provider];
+  const cookie = profile.cookie();
+  const cacheKey = `${parsed.provider}:${parsed.pwdId}:${parsed.passcode}:${cookie ? 'auth' : 'guest'}`;
+  const cached = shareCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < CACHE_TTL) return cached;
+
+  const jar = createCookieJar(cookie);
+  let tokenPayload;
+  try {
+    tokenPayload = await apiRequest(parsed.provider, '/share/sharepage/token', {
+      method: 'POST',
+      body: { pwd_id: parsed.pwdId, passcode: parsed.passcode },
+      jar,
+    });
+  } catch (error) {
+    throw new HttpError(502, shareErrorMessage(parsed.provider, error));
+  }
+  const stoken = String(tokenPayload.data?.stoken || '');
+  if (!stoken) throw new HttpError(502, '网盘没有返回分享访问令牌，请检查链接与提取码');
+
+  const session = { at: Date.now(), key: cacheKey, provider: parsed.provider, pwdId: parsed.pwdId, stoken, jar, files: null, truncated: false };
+  if (shareCache.size >= 50) {
+    const oldest = shareCache.keys().next().value;
+    if (oldest) shareCache.delete(oldest);
+  }
+  shareCache.set(cacheKey, session);
+  return session;
+}
+
+async function listDirectory(session, pdirFid) {
+  const entries = [];
+  for (let page = 1; page <= 5; page += 1) {
+    const payload = await apiRequest(session.provider, '/share/sharepage/detail', {
+      jar: session.jar,
+      query: {
+        pwd_id: session.pwdId,
+        stoken: session.stoken,
+        pdir_fid: pdirFid,
+        force: 0,
+        _page: page,
+        _size: MAX_PAGE_SIZE,
+        _fetch_banner: 0,
+        _fetch_share: 0,
+        _fetch_total: 1,
+        _sort: 'file_type:asc,file_name:asc',
+      },
+    });
+    const list = Array.isArray(payload.data?.list) ? payload.data.list : [];
+    entries.push(...list);
+    const total = Number(payload.metadata?._total ?? payload.data?._total ?? 0);
+    if (list.length < MAX_PAGE_SIZE || (total > 0 && entries.length >= total)) break;
+  }
+  return entries;
+}
+
+async function collectVideoFiles(session) {
+  if (session.files) return session.files;
+  const files = [];
+  const queue = [{ fid: '0', path: '', depth: 0 }];
+  const visited = new Set();
+  let folderCount = 0;
+  let truncated = false;
+
+  while (queue.length > 0) {
+    const folder = queue.shift();
+    if (visited.has(folder.fid)) continue;
+    visited.add(folder.fid);
+    let entries;
+    try {
+      entries = await listDirectory(session, folder.fid);
+    } catch (error) {
+      if (folder.depth === 0) throw new HttpError(502, shareErrorMessage(session.provider, error));
+      continue; // 某个子目录读取失败不影响其他视频
+    }
+    for (const item of entries) {
+      if (files.length >= MAX_ENTRIES || folderCount >= MAX_FOLDERS) {
+        truncated = true;
+        break;
+      }
+      const name = String(item.file_name || '').trim();
+      const fid = String(item.fid || '');
+      if (!name || !fid) continue;
+      const isDir = item.dir === true || item.file_type === 0;
+      if (isDir) {
+        if (folder.depth < MAX_DEPTH) {
+          folderCount += 1;
+          queue.push({ fid, path: folder.path ? `${folder.path} / ${name}` : name, depth: folder.depth + 1 });
+        } else {
+          truncated = true;
+        }
+      } else if (isVideo(name)) {
+        files.push({
+          fid,
+          shareFidToken: String(item.share_fid_token || ''),
+          name,
+          path: folder.path,
+          size: formatSize(item.size),
+          duration: Number(item.duration) > 0 ? Number(item.duration) : null,
+        });
+      }
+    }
+    if (truncated) break;
+  }
+
+  const result = { files, truncated };
+  session.files = result;
+  session.at = Date.now();
+  return result;
+}
+
+function pickDownloadUrl(data) {
+  const list = Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
+  for (const item of list) {
+    const url = item?.download_url || item?.downloadUrl;
+    if (url) return String(url);
+  }
+  if (typeof data?.download_url === 'string') return data.download_url;
+  if (Array.isArray(data?.data)) return pickDownloadUrl(data.data);
+  return null;
+}
+
+async function resolveDownloadUrl(session, file) {
+  const profile = PROVIDERS[session.provider];
+  // 直链按取链请求携带的 Cookie 签发，必须在接口响应轮换 Cookie 之前快照。
+  const cookieSnapshot = session.jar.header();
+  let payload;
+  try {
+    payload = await apiRequest(session.provider, '/file/download', {
+      method: 'POST',
+      jar: session.jar,
+      body: {
+        fids: [file.fid],
+        share_fid_tokens: [file.shareFidToken],
+        pwd_id: session.pwdId,
+        stoken: session.stoken,
+      },
+    });
+  } catch (error) {
+    const wrapped = new Error(shareErrorMessage(session.provider, error));
+    wrapped.code = error.code;
+    throw wrapped;
+  }
+
+  let downloadUrl = pickDownloadUrl(payload.data);
+  const taskId = payload.data?.task_id;
+  if (!downloadUrl && taskId) {
+    for (let attempt = 0; attempt < 8 && !downloadUrl; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      try {
+        const task = await apiRequest(session.provider, '/task', {
+          jar: session.jar,
+          query: { task_id: taskId, retry_index: attempt },
+        });
+        downloadUrl = pickDownloadUrl(task.data) || pickDownloadUrl(task.data?.data);
+        if (Number(task.data?.status) === 2 && !downloadUrl) break;
+      } catch {
+        // 单次任务查询失败时继续重试
+      }
+    }
+  }
+  if (!downloadUrl) throw new Error('网盘没有返回下载地址，可能是登录态失效、文件过大或该文件不支持下载');
+
+  let parsed;
+  try {
+    parsed = new URL(downloadUrl);
+  } catch {
+    throw new Error('网盘返回的下载地址无效');
+  }
+  const host = parsed.hostname.toLowerCase();
+  const expectedSuffix = session.provider === 'quark' ? '.quark.cn' : '.uc.cn';
+  if (host !== expectedSuffix.slice(1) && !host.endsWith(expectedSuffix) && !extraStreamHostAllowed(host)) {
+    throw new Error(`下载地址域名（${host}）不在允许范围内，请联系管理员检查代理白名单`);
+  }
+
+  const token = signStreamUrl(downloadUrl, {
+    ttlMs: 25 * 60 * 1000,
+    provider: session.provider,
+    credential: {
+      cookie: cookieSnapshot,
+      userAgent: NETDISK_UA,
+      referer: profile.referer,
+      origin: profile.origin,
+    },
+  });
+  return `/api/proxy/stream?token=${encodeURIComponent(token)}`;
+}
+
+export function netdiskCookieStatus() {
+  return {
+    quarkCookie: Boolean(config.quarkCookie),
+    ucCookie: Boolean(config.ucCookie),
+  };
+}
+
+export async function resolveNetdisk(rawUrl, selectedFid, fallbackPasscode = '') {
+  const parsed = parseNetdiskUrl(rawUrl, fallbackPasscode);
+  let session = await getShareSession(parsed);
+  let collected;
+  try {
+    collected = await collectVideoFiles(session);
+  } catch (error) {
+    // 缓存的 stoken 可能已过期：淘汰后重新换取一次，仍失败则把原因返回给前端。
+    if (error.status >= 500) {
+      shareCache.delete(session.key);
+      session = await getShareSession(parsed);
+      collected = await collectVideoFiles(session);
+    } else {
+      throw error;
+    }
+  }
+  const { files, truncated } = collected;
+  if (files.length === 0) {
+    throw new HttpError(404, '这个分享里没有找到视频文件（仅支持常见视频格式，压缩包需先下载解压）');
+  }
+  const requested = selectedFid ? String(selectedFid) : '';
+  const selected = files.find((file) => file.fid === requested) || files[0];
+  const profile = PROVIDERS[parsed.provider];
+  const cookieConfigured = Boolean(profile.cookie());
+
+  let streamUrl = null;
+  let playError = null;
+  if (!cookieConfigured) {
+    playError = `管理员尚未配置${profile.label} Cookie，暂时只能选择文件，无法站内播放`;
+  } else {
+    try {
+      streamUrl = await resolveDownloadUrl(session, selected);
+    } catch (error) {
+      playError = error.message || '获取播放地址失败';
+      shareCache.delete(session.key);
+      if (error.code === 31001 || /登录态|Cookie/.test(playError)) {
+        playError += '；请在本机 .env 更新对应 Cookie 后重启服务';
+      }
+    }
+  }
+
+  return {
+    supported: true,
+    mode: 'netdisk',
+    provider: parsed.provider,
+    providerLabel: profile.label,
+    cookieConfigured,
+    files: files.map((file) => ({
+      fid: file.fid,
+      name: file.name,
+      path: file.path,
+      size: file.size,
+      duration: file.duration,
+    })),
+    selectedFid: selected.fid,
+    truncated,
+    streamUrl,
+    currentKey: 'original',
+    qualities: [],
+    playError,
+  };
+}

@@ -35,7 +35,7 @@ export const FORMAT_LABELS = {
 
 export const TITLE_STATUS_OPTIONS = Object.entries(WATCH_LABELS).map(([value, label]) => ({ value, label }));
 
-// 可以通过站内内嵌/解析播放的来源平台（网盘在接入公开接口前仍走外链）。
+// 可以通过第三方解析接口内嵌播放的来源平台（B站、微博、网盘有各自的真实流分支）。
 export const EMBED_PLATFORMS = ['bilibili', 'weibo', 'other'];
 
 export function buildParserSrc(template, url) {

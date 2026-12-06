@@ -2,6 +2,7 @@ import express from 'express';
 import { HttpError, optionalUrl } from '../auth.js';
 import { config } from '../config.js';
 import { signStreamUrl } from '../stream.js';
+import { netdiskCookieStatus, resolveNetdisk } from './netdisk.js';
 
 const router = express.Router();
 
@@ -156,7 +157,18 @@ router.get('/bilibili', async (req, res) => {
 });
 
 router.get('/status', (_req, res) => {
-  res.json({ bilibiliCookie: Boolean(config.bilibiliCookie), weiboCookie: Boolean(config.weiboCookie) });
+  res.json({
+    bilibiliCookie: Boolean(config.bilibiliCookie),
+    weiboCookie: Boolean(config.weiboCookie),
+    ...netdiskCookieStatus(),
+  });
+});
+
+/* ------------------------------ 夸克 / UC 网盘 ------------------------------ */
+
+router.get('/netdisk', async (req, res) => {
+  const result = await resolveNetdisk(req.query.url, req.query.fid, req.query.pwd);
+  res.json(result);
 });
 
 /* ------------------------------ 微博视频真实流 ------------------------------ */

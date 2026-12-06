@@ -10,7 +10,7 @@
     "dev": "concurrently -k -n API,WEB -c yellow,cyan \"node --watch server/index.js\" \"vite --host 0.0.0.0\"",
     "build": "vite build",
     "start": "node server/index.js",
-    "check": "node --check server/index.js && node --check server/db.js && node --check server/auth.js && node --check server/stream.js && node --check server/routes/parsers.js && node --check server/routes/lookup.js && node --check server/routes/proxy.js"
+    "check": "node --check server/index.js && node --check server/db.js && node --check server/auth.js && node --check server/stream.js && node --check server/config.js && node --check server/routes/parsers.js && node --check server/routes/lookup.js && node --check server/routes/netdisk.js && node --check server/routes/proxy.js"
   },
   "dependencies": {
     "archiver": "^7.0.1",
