@@ -164,6 +164,7 @@ router.get('/status', (_req, res) => {
 const WEIBO_HOSTS = new Set(['weibo.com', 'www.weibo.com', 'm.weibo.cn', 'weibo.cn', 'www.weibo.cn', 't.cn', 'video.weibo.com', 'tv.weibo.com']);
 const WEIBO_MOBILE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
 const BID_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const WEIBO_QUALITY_MAP = { '1080p': '1080P', '720p': '720P', '540p': '540P', '480p': '480P', '360p': '360P', hd: '高清', sd: '流畅', ld: '流畅' };
 const WEIBO_QUALITY_LABELS = {
   mp4_1080p_mp4: '1080P',
   mp4_720p_mp4: '720P',
@@ -174,7 +175,8 @@ const WEIBO_QUALITY_LABELS = {
   stream_url: '流畅',
   mp4_sd_url: '流畅',
 };
-const WEIBO_QUALITY_ORDER = ['mp4_1080p_mp4', 'mp4_720p_mp4', 'mp4_hd_mp4', 'stream_url_hd', 'mp4_hd_url', 'mp4_ld_mp4', 'stream_url', 'mp4_sd_url'];
+const WEIBO_QUALITY_ORDER = ['1080P', '720P', '540P', '480P', '360P', '高清', '流畅'];
+const WEIBO_PAGE_HOSTS = new Set(['weibo.com', 'www.weibo.com', 'm.weibo.cn', 'weibo.cn', 'www.weibo.cn', 'video.weibo.com', 'tv.weibo.com']);
 
 /** 微博网页版用 base62 的 bid 表示同一篇内容，这里换算回数字 mid。 */
 function weiboBidToMid(bid) {
@@ -221,35 +223,65 @@ function parseWeibo(url) {
   return null;
 }
 
+/** 从 urls 的 h264/h265 各档 key 推断清晰度标签，如 mp4_720p_mp4 / h265_1080p_mp4。 */
+function weiboQualityLabelFromKey(key) {
+  const match = /^(?:mp4|h264|h265|m3u8)?[_-]?(1080p|720p|540p|480p|360p|hd|sd|ld)(?:[_-]?(?:mp4|m3u8))?$/i.exec(String(key));
+  if (!match) return null;
+  const base = WEIBO_QUALITY_MAP[match[1].toLowerCase()];
+  if (!base) return null;
+  return /^h265/i.test(key) && !/h264/i.test(key) ? `${base} HEVC` : base;
+}
+
+const WEIBO_QUERY_ORDER = (a, b) => a.priority - b.priority;
+
 function collectWeiboStreams(info) {
   if (!info || typeof info !== 'object') return [];
   const found = [];
+  const push = (key, label, url, priority) => {
+    if (label && typeof url === 'string' && /^https?:\/\/\S+$/i.test(url)) {
+      found.push({ key, label, url: url.trim(), priority });
+    }
+  };
   const urls = info.urls && typeof info.urls === 'object' ? info.urls : {};
   for (const [key, value] of Object.entries(urls)) {
-    if (WEIBO_QUALITY_LABELS[key] && typeof value === 'string' && /^https?:\/\/\S+$/i.test(value)) {
-      found.push({ key, label: WEIBO_QUALITY_LABELS[key], url: value.trim() });
-    }
+    const label = WEIBO_QUALITY_LABELS[key] || weiboQualityLabelFromKey(key);
+    const isHevc = /HEVC/.test(label || '');
+    if (label) push(`urls:${key}`, label, value, WEIBO_QUALITY_ORDER.indexOf(label.replace(' HEVC', '')) + (isHevc ? 0.5 : 0));
   }
   const playback = Array.isArray(info.playback_list) ? info.playback_list : [];
   for (const item of playback) {
     const url = item?.play_info?.url;
     if (typeof url !== 'string' || !/^https?:\/\/\S+$/i.test(url)) continue;
     const label = String(item?.play_info?.quality_label || item?.play_info?.quality || '播放').trim();
-    found.push({ key: `playback:${label}:${found.length}`, label, url: url.trim() });
+    found.push({ key: `playback:${label}:${found.length}`, label, url: url.trim(), priority: WEIBO_QUALITY_ORDER.length + found.length });
+  }
+  const streamList = Array.isArray(info.streams) ? info.streams : [];
+  for (const item of streamList) {
+    const options = Array.isArray(item?.options) ? item.options : [];
+    for (const option of options) {
+      const url = typeof option?.url === 'string' ? option.url : '';
+      if (!/^https?:\/\/\S+$/i.test(url)) continue;
+      const label = String(option?.quality_label || option?.quality || '播放').trim();
+      found.push({ key: `streams:${label}:${found.length}`, label, url: url.trim(), priority: WEIBO_QUALITY_ORDER.length + found.length });
+    }
   }
   for (const field of ['stream_url_hd', 'mp4_hd_url', 'stream_url', 'mp4_sd_url']) {
     const value = typeof info[field] === 'string' ? info[field].trim() : '';
-    if (value && /^https?:\/\/\S+$/i.test(value)) found.push({ key: field, label: WEIBO_QUALITY_LABELS[field], url: value });
+    if (value && /^https?:\/\/\S+$/i.test(value)) {
+      found.push({ key: field, label: WEIBO_QUALITY_LABELS[field], url: value, priority: WEIBO_QUALITY_ORDER.length + found.length + 10 });
+    }
   }
+  const sorted = found.sort(WEIBO_QUERY_ORDER);
   const unique = [];
-  for (const item of found) {
-    if (!unique.some((existing) => existing.url === item.url)) unique.push(item);
+  for (const item of sorted) {
+    const existing = unique.find((candidate) => candidate.url === item.url || (!item.label.includes('HEVC') && candidate.label === item.label));
+    if (existing) {
+      if (existing.label.includes('HEVC') && !item.label.includes('HEVC')) existing.label = item.label; // 同画质优先 h264
+      continue;
+    }
+    unique.push({ key: item.key, label: item.label, url: item.url });
   }
-  const order = (item) => {
-    const index = WEIBO_QUALITY_ORDER.indexOf(item.key);
-    return index >= 0 ? index : WEIBO_QUALITY_ORDER.length + unique.indexOf(item);
-  };
-  return unique.sort((a, b) => order(a) - order(b));
+  return unique;
 }
 
 function weiboDuration(info) {
@@ -304,24 +336,70 @@ async function resolveWeiboByOid(oid) {
   return { error: '微博视频组件接口没有返回播放地址（可能需要配置 WEIBO_COOKIE）' };
 }
 
+/** t.cn 落地页（weibo.cn/sinaurl 等）里常见的几种目标地址写法。 */
+function extractWeiboTargetFromHtml(html) {
+  const patterns = [/URL='([^']+)'/i, /URL="([^"]+)"/i, /location\.replace\(['"]([^'"]+)['"]\)/i, /location\.href\s*=\s*['"]([^'"]+)['"]/];
+  for (const pattern of patterns) {
+    const match = pattern.exec(html);
+    if (!match) continue;
+    try {
+      const target = new URL(match[1], 'https://t.cn');
+      if (WEIBO_PAGE_HOSTS.has(target.hostname.toLowerCase())) return target.toString();
+    } catch {
+      // 继续尝试下一个模式
+    }
+  }
+  return null;
+}
+
 /**
- * t.cn 短链跟随到最终微博地址（允许 http，m.weibo.cn 落地页常见），
- * 最终域名必须是微博域名，避免被当作跳板。
+ * t.cn 短链手动逐跳跟随（最多 5 跳），允许 http 中间跳转，
+ * 失败时抛出带原因的错误，便于把问题反馈给用户。
  */
 async function resolveWeiboShortLink(start) {
-  const response = await fetch(start, {
-    redirect: 'follow',
-    headers: { 'User-Agent': WEIBO_MOBILE_UA },
-    signal: AbortSignal.timeout(8000),
-  });
-  response.body?.cancel?.();
-  let parsed;
-  try {
-    parsed = new URL(response.url || start);
-  } catch {
-    return null;
+  let current = start;
+  for (let hop = 0; hop < 5; hop += 1) {
+    let response;
+    try {
+      response = await fetch(current, {
+        redirect: 'manual',
+        headers: {
+          'User-Agent': WEIBO_MOBILE_UA,
+          Accept: 'text/html,application/xhtml+xml,*/*',
+          Referer: 'https://t.cn/',
+          ...(config.weiboCookie ? { Cookie: config.weiboCookie } : {}),
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch (err) {
+      const code = err?.cause?.code || err?.name || '网络错误';
+      throw new Error(`访问短链失败（${code}）`);
+    }
+    response.body?.cancel?.();
+    if (REDIRECT_STATUSES.has(response.status)) {
+      const location = response.headers.get('location');
+      if (!location) throw new Error(`短链返回 ${response.status} 但没有跳转地址`);
+      current = new URL(location, current).toString();
+      continue;
+    }
+    const finalUrl = new URL(current);
+    const host = finalUrl.hostname.toLowerCase();
+    if (host.includes('passport.weibo.cn') || host.includes('visitor.weibo.com')) {
+      throw new Error('短链被要求微博访客验证（请在 .env 配置有效的 WEIBO_COOKIE 后重启重试）');
+    }
+    if (host === 't.cn' && response.status === 200) {
+      const text = await response.text().catch(() => '');
+      const extracted = text ? extractWeiboTargetFromHtml(text) : null;
+      if (extracted) {
+        current = extracted;
+        continue;
+      }
+      throw new Error('短链没有内容或已失效');
+    }
+    if (WEIBO_PAGE_HOSTS.has(host)) return finalUrl.toString();
+    throw new Error(`跳转到了非微博地址（${host}）`);
   }
-  return WEIBO_HOSTS.has(parsed.hostname.toLowerCase()) ? parsed.toString() : null;
+  throw new Error('短链跳转层级过多');
 }
 
 router.get('/weibo', async (req, res) => {
@@ -330,8 +408,8 @@ router.get('/weibo', async (req, res) => {
   if (url.hostname.toLowerCase() === 't.cn') {
     // t.cn 短链的常见形态就是 http，统一升级为 https 再跟随。
     const httpsStart = `https://t.cn${url.pathname}${url.search || ''}`;
-    const resolved = await resolveWeiboShortLink(httpsStart).catch(() => null);
-    if (!resolved) throw new HttpError(502, '短链解析失败');
+    const resolved = await resolveWeiboShortLink(httpsStart).catch((err) => ({ error: err?.message || '未知原因' }));
+    if (!resolved || resolved.error) throw new HttpError(502, `短链解析失败：${resolved?.error || '未知原因'}`);
     url = new URL(resolved);
   } else if (url.protocol !== 'https:') {
     throw new HttpError(400, message);
