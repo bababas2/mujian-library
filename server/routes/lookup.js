@@ -177,8 +177,10 @@ async function buildBilibiliStream(parsed, cid, qnNumber, platform, meta) {
     lastProbe = probe;
   }
   if (!chosen) {
-    const node = lastProbe?.host ? `节点 ${lastProbe.host}` : '全部节点';
-    return { error: `B 站视频${node}不可用（${lastProbe?.status || '网络错误'}），可稍后重试` };
+    // 服务器侧 probe 不通不代表浏览器端不能播放（尤其海外/边缘 CDN 节点），
+    // 让浏览器通过代理自行尝试第一个候选地址，失败时再报播放器错误。
+    chosen = candidates[0];
+    console.warn(`[bilibili] 服务器探测 B 站节点均失败，仍返回首个候选让浏览器代理尝试：${lastProbe?.host || 'unknown'} ${lastProbe?.status || ''}`);
   }
   const descriptions = Array.isArray(data.accept_description) ? data.accept_description : [];
   const qualities = (Array.isArray(data.accept_quality) ? data.accept_quality : [])
@@ -244,7 +246,9 @@ async function buildBilibiliDash(parsed, cid, meta) {
       const probe = await probeStreamUrl(candidate, { referer: BILIBILI_REFERER, cookie });
       if (probe.ok) return candidate;
     }
-    return null;
+    // 服务器侧探测失败时仍让浏览器端通过代理尝试主地址，避免高画质被错误丢弃。
+    console.warn(`[bilibili] DASH 节点服务器探测失败，fallback 到 base_url：${safeHostOf(entry.base_url)}`);
+    return entry.base_url;
   };
 
   return {
@@ -309,8 +313,19 @@ async function resolveBilibiliStream(parsed, qnKey) {
   const dashQn = wanted.match(/^d(\d+)$/)?.[1];
   const mp4Qn = wanted.match(/^[md](\d+)$/)?.[1] || (/^\d+$/.test(wanted) ? wanted : '80');
 
-  // 自动档：先拿 MP4 直链（快），DASH 最高档清晰度更高时才默认 DASH。
+  // 自动档：优先走 DASH（1080P+/4K），只有 DASH 拿不到或画质不高于 720P 时才回退 MP4。
+  // 明确选择 d 档位时按用户选择；明确选择 m 档位时只走 MP4。
   let attempt = null;
+  if (dash) {
+    const dashMax = Math.max(...dash.byQn.keys());
+    if (dashQn || dashMax > 64) {
+      const dashResult = await dash.pick(dashQn ? Number(dashQn) : null);
+      if (dashResult.videoUrl) return dashResult;
+      if (dashQn) return { error: dashResult.error };
+      // 自动档 DASH 取链失败时继续尝试 MP4，而不是直接报错。
+    }
+  }
+
   if (!dashQn) {
     attempt = await buildBilibiliStream(parsed, cid, mp4Qn, 'pc', meta);
     if (!attempt.streamUrl) {
@@ -320,18 +335,6 @@ async function resolveBilibiliStream(parsed, qnKey) {
     }
   }
 
-  if (dash) {
-    const dashMax = Math.max(...dash.byQn.keys());
-    const mp4Quality = attempt?.streamUrl && attempt.currentKey ? Number(attempt.currentKey.slice(1)) : 0;
-    if (dashQn || !attempt?.streamUrl || dashMax > mp4Quality) {
-      const dashResult = await dash.pick(dashQn ? Number(dashQn) : null);
-      if (dashResult.videoUrl) return dashResult;
-      if (dashQn) return { error: dashResult.error };
-    }
-    if (attempt?.streamUrl) {
-      attempt.qualities = [...(attempt.qualities || []), ...dash.qualities.filter((item) => !attempt.qualities.some((q) => q.key === item.key))];
-    }
-  }
   if (attempt?.streamUrl) return attempt;
   return { error: attempt?.error || dash?.error || '无法获取 B 站播放地址' };
 }

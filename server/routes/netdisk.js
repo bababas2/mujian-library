@@ -448,22 +448,31 @@ async function resolveDownloadUrl(session, file) {
 
   let downloadUrl = pickDownloadUrl(payload.data);
   const taskId = payload.data?.task_id;
+  let taskStatus = null;
   if (!downloadUrl && taskId) {
-    for (let attempt = 0; attempt < 8 && !downloadUrl; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 700));
+    // 大文件（几十 GB）生成下载直链可能需要 10-30 秒，拉长轮询窗口。
+    const maxAttempts = 30;
+    for (let attempt = 0; attempt < maxAttempts && !downloadUrl; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000 + attempt * 200));
       try {
         const task = await apiRequest(session.provider, '/task', {
           jar: session.jar,
-          query: { task_id: taskId, retry_index: attempt },
+          query: { task_id: taskId },
         });
         downloadUrl = pickDownloadUrl(task.data) || pickDownloadUrl(task.data?.data);
-        if (Number(task.data?.status) === 2 && !downloadUrl) break;
+        taskStatus = Number(task.data?.status);
+        if ((taskStatus === 2 || taskStatus === -1) && !downloadUrl) break;
       } catch {
         // 单次任务查询失败时继续重试
       }
     }
   }
-  if (!downloadUrl) throw new Error('网盘没有返回下载地址，可能是登录态失效、文件过大或该文件不支持下载');
+  if (!downloadUrl) {
+    if (taskId && taskStatus !== 2 && taskStatus !== -1) {
+      throw new Error('网盘仍在准备下载直链（大文件需要较长时间），请关闭播放页后稍等再试');
+    }
+    throw new Error('网盘没有返回下载地址，可能是登录态失效、文件过大或该文件不支持下载');
+  }
 
   let parsed;
   try {
@@ -543,13 +552,15 @@ export async function resolveNetdisk(rawUrl, selectedFid, fallbackPasscode = '',
         streamUrl = await resolveDownloadUrl(session, selected);
       } catch (downloadError) {
         playError = downloadError.message || error.message || '获取播放地址失败';
-        if (!/size limit|文件过大/i.test(String(downloadError.message || ''))) {
+        if (!/size limit|文件过大|准备下载直链/i.test(String(downloadError.message || ''))) {
           shareCache.delete(session.key);
         }
-        if (error.code === 31001 || /登录态|Cookie/.test(playError)) {
+        if (error.code === 31001 || /登录态|Cookie/i.test(playError)) {
           playError += '；请在本机 .env 更新对应 Cookie 后重启服务';
         } else if (/size limit|文件过大/i.test(String(downloadError.message || ''))) {
           playError += '（这类超大文件需要夸克会员账号才能直链下载，且暂无转码流；建议换用体积较小的分享源）';
+        } else if (/准备下载直链/i.test(String(downloadError.message || ''))) {
+          playError += '；若几分钟后仍无法播放，请检查当前账号是否为夸克会员，或直接用夸克客户端下载该文件';
         }
       }
     }
