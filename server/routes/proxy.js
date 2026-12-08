@@ -1,11 +1,49 @@
 import express from 'express';
 import { HttpError } from '../auth.js';
-import { getStreamTicket, streamUpstreamContext, streamUrlAllowed, verifyStreamToken } from '../stream.js';
+import { signStreamUrl, getStreamTicket, streamUpstreamContext, streamUrlAllowed, verifyStreamToken } from '../stream.js';
 
 const router = express.Router();
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
 const FORWARD_HEADERS = ['content-type', 'content-length', 'content-range', 'accept-ranges'];
+const PLAYLIST_SNIFF = /^#EXTM3U/;
+const PLAYLIST_MAX_BYTES = 8 * 1024 * 1024;
+const CHILD_TOKEN_TTL_MS = 25 * 60 * 1000;
+
+/**
+ * 把 m3u8 播放列表里的分片 / 变体 / 密钥地址重新签名成本站代理地址。
+ * 网盘转码流的分片可能落在任意 CDN 子域，浏览器直接请求会因 Referer/Cookie/跨域失败，
+ * 因此必须让所有子请求都经过 /api/proxy/stream，由服务端补齐请求头。
+ */
+function rewritePlaylistToProxy(text, baseUrl, tokenData) {
+  const signChild = (raw) => {
+    const value = String(raw || '').trim();
+    if (!value || value.startsWith('#')) return value;
+    let child;
+    try {
+      child = new URL(value, baseUrl);
+    } catch {
+      return value;
+    }
+    const target = child.toString();
+    if (!streamUrlAllowed(target)) throw new HttpError(403, '视频分片地址指向了不允许代理的域名');
+    const token = signStreamUrl(target, {
+      ttlMs: CHILD_TOKEN_TTL_MS,
+      ...(tokenData.provider ? { provider: tokenData.provider } : {}),
+      ...(tokenData.tid ? { ticketId: tokenData.tid } : {}),
+    });
+    return `/api/proxy/stream?token=${encodeURIComponent(token)}`;
+  };
+  return text.split(/\r?\n/).map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    if (trimmed.startsWith('#')) {
+      // #EXT-X-KEY / #EXT-X-MAP 的 URI 属性同样需要代理（密钥请求也带凭据）。
+      return line.replace(/URI="([^"]+)"/g, (_match, uri) => `URI="${signChild(uri)}"`);
+    }
+    return signChild(trimmed);
+  }).join('\n');
+}
 
 /**
  * 代理 B 站等平台的真实视频流：浏览器 <video> 无法自定义 Referer / Cookie，
@@ -78,24 +116,55 @@ router.get('/stream', async (req, res) => {
     throw new HttpError(502, `视频源返回 ${upstream.status}`);
   }
 
-  res.status(upstream.status);
-  for (const name of FORWARD_HEADERS) {
-    const value = upstream.headers.get(name);
-    if (value) res.setHeader(name, value);
-  }
   res.setHeader('Cache-Control', 'no-store');
   if (!upstream.body) return res.end();
 
   const reader = upstream.body.getReader();
   res.on('close', () => { reader.cancel().catch(() => {}); });
   try {
+    const first = await reader.read();
+    if (first.done) return res.end();
+    const contentType = String(upstream.headers.get('content-type') || '');
+    const headText = Buffer.from(first.value.slice(0, 100)).toString('utf8');
+    const isPlaylist = /m3u8/i.test(currentTarget) || /mpegurl/i.test(contentType) || PLAYLIST_SNIFF.test(headText);
+    if (isPlaylist) {
+      // 播放列表：整段读出后重写子地址，再以文本形式返回。
+      const chunks = [Buffer.from(first.value)];
+      let size = chunks[0].length;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(Buffer.from(value));
+        size += value.length;
+        if (size > PLAYLIST_MAX_BYTES) break;
+      }
+      const text = Buffer.concat(chunks).toString('utf8');
+      const rewritten = PLAYLIST_SNIFF.test(text) || /m3u8/i.test(currentTarget)
+        ? rewritePlaylistToProxy(text, currentTarget, tokenData)
+        : text;
+      if (res.writableEnded) return;
+      res.status(200);
+      res.setHeader('Content-Type', /mpegurl/i.test(contentType) ? contentType : 'application/vnd.apple.mpegurl');
+      res.setHeader('Content-Length', Buffer.byteLength(rewritten));
+      return res.end(rewritten);
+    }
+    // 普通媒体流：透传 Range 相关响应头并保持 206 状态，支持拖动进度。
+    res.status(upstream.status);
+    for (const name of FORWARD_HEADERS) {
+      const value = upstream.headers.get(name);
+      if (value) res.setHeader(name, value);
+    }
+    res.setHeader('Content-Type', contentType || 'application/octet-stream');
+    res.write(Buffer.from(first.value));
     for (;;) {
       const { done, value } = await reader.read();
       if (done || res.writableEnded) break;
       res.write(Buffer.from(value));
     }
-  } catch {
-    // 客户端中断或上游断开：直接结束响应即可。
+  } catch (error) {
+    // 客户端中断或上游断开：直接结束响应即可；签名失败等错误在响应前原样抛出。
+    if (error instanceof HttpError && !res.headersSent) throw error;
+    if (!res.writableEnded) res.end();
   }
   res.end();
 });

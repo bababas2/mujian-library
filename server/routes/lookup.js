@@ -168,7 +168,7 @@ router.get('/status', (_req, res) => {
 /* ------------------------------ 夸克 / UC 网盘 ------------------------------ */
 
 router.get('/netdisk', async (req, res) => {
-  const result = await resolveNetdisk(req.query.url, req.query.fid, req.query.pwd);
+  const result = await resolveNetdisk(req.query.url, req.query.fid, req.query.pwd, req.query.quality || '');
   res.json(result);
 });
 

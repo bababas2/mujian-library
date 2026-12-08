@@ -178,6 +178,9 @@ function shareErrorMessage(provider, error) {
   if (error?.code === 41038) {
     return '网盘拒绝了这个文件的下载请求，请尝试选择其他文件，或在原平台打开';
   }
+  if (/size limit|文件过大|file size/i.test(message)) {
+    return `${PROVIDERS[provider].label}限制当前账号直接下载大文件（非会员限制），请稍后重试或联系管理员`;
+  }
   return message || '网盘接口暂时不可用';
 }
 
@@ -303,6 +306,116 @@ function pickDownloadUrl(data) {
   return null;
 }
 
+/* ------------------------- 转码播放流（file/v2/play） ------------------------- */
+
+const RESOLUTION_LABELS = { low: '流畅', normal: '标清', high: '高清', super: '超清', '2k': '2K', '4k': '4K' };
+// 夸克 / UC 对分享文件的下载直链有账号等级限制（非会员大文件报 “download file size limit”，
+// UC 非会员甚至会换成宣传片），因此视频一律优先走 file/v2/play 的转码播放流，下载直链只作兜底。
+const playCache = new Map();
+const PLAY_CACHE_TTL = 5 * 60 * 1000;
+const PLAY_CACHE_LIMIT = 200;
+
+function isBrowserFriendlyName(name) {
+  const match = /\.([a-z0-9]{2,5})$/i.exec(String(name || ''));
+  return Boolean(match && ['mp4', 'm4v', 'mov', 'webm'].includes(match[1].toLowerCase()));
+}
+
+function rememberPlay(key, value) {
+  if (playCache.size >= PLAY_CACHE_LIMIT) {
+    const oldest = playCache.keys().next().value;
+    if (oldest !== undefined) playCache.delete(oldest);
+  }
+  playCache.set(key, { at: Date.now(), value });
+}
+
+/**
+ * 通过 file/v2/play 获取分享内视频的转码播放流（HLS，多清晰度）；
+ * 播放地址按取链时的 Cookie 签发，需要先快照 Cookie 再调用接口。
+ */
+async function resolvePlaybackEntries(session, file) {
+  const attempts = session.provider === 'uc' ? ['/file/v2/play', '/file/v2/play/project'] : ['/file/v2/play'];
+  let lastError = null;
+  for (const pathname of attempts) {
+    try {
+      const payload = await apiRequest(session.provider, pathname, {
+        method: 'POST',
+        jar: session.jar,
+        body: {
+          fid: file.fid,
+          pwd_id: session.pwdId,
+          stoken: session.stoken,
+          share_fid_token: file.shareFidToken,
+          resolutions: 'normal,low,high,super,2k,4k',
+          supports: 'fmp4,m3u8',
+        },
+      });
+      const list = Array.isArray(payload.data?.video_list) ? payload.data.video_list : [];
+      const entries = [];
+      for (const item of list) {
+        const url = String(item?.video_info?.url || '').trim();
+        if (!url) continue;
+        const raw = String(item?.trans_status || '') === 'raw';
+        const width = Number(item?.video_info?.width) || 0;
+        const height = Number(item?.video_info?.height) || 0;
+        const resolution = String(item?.resolution || '').toLowerCase();
+        entries.push({
+          key: raw ? 'original' : (resolution || (height ? `h${height}` : `w${width}`)),
+          label: raw
+            ? '原画'
+            : (height ? `${height}P` : (RESOLUTION_LABELS[resolution] || resolution.toUpperCase() || '转码')),
+          url,
+          width,
+          raw,
+          // 不是渐进式 mp4 一律按 HLS 处理；代理会按实际内容自动回退为直传。
+          hls: !/\.(mp4|m4v|mov|webm)(\?|$)/i.test(url),
+        });
+      }
+      if (entries.length > 0) return entries;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error('网盘没有返回转码播放流');
+}
+
+async function resolveNetdiskStream(session, file, qualityKey) {
+  const profile = PROVIDERS[session.provider];
+  const cacheKey = `${session.key}:${file.fid}:${qualityKey || 'auto'}`;
+  const cached = playCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < PLAY_CACHE_TTL) return cached.value;
+
+  // 直链 / 播放地址按取链时的 Cookie 签发，必须在接口响应轮换 Cookie 之前快照。
+  const credential = {
+    cookie: session.jar.header(),
+    userAgent: NETDISK_UA,
+    referer: profile.referer,
+    origin: profile.origin,
+  };
+
+  const entries = (await resolvePlaybackEntries(session, file)).sort((a, b) => b.width - a.width);
+  let chosen = qualityKey ? entries.find((item) => item.key === String(qualityKey)) : null;
+  if (!chosen) {
+    // 默认清晰度：浏览器友好容器（mp4 等）优先原画直链，否则取分辨率最高的转码流。
+    const raw = entries.find((item) => item.raw);
+    chosen = raw && isBrowserFriendlyName(file.name) ? raw : entries[0];
+  }
+  if (!chosen) throw new Error('网盘没有返回可播放的视频流');
+
+  const token = signStreamUrl(chosen.url, {
+    ttlMs: 25 * 60 * 1000,
+    provider: session.provider,
+    credential,
+  });
+  const value = {
+    streamUrl: `/api/proxy/stream?token=${encodeURIComponent(token)}`,
+    currentKey: chosen.key,
+    qualities: entries.map((item) => ({ key: item.key, label: item.label })),
+    hls: chosen.hls,
+  };
+  rememberPlay(cacheKey, value);
+  return value;
+}
+
 async function resolveDownloadUrl(session, file) {
   const profile = PROVIDERS[session.provider];
   // 直链按取链请求携带的 Cookie 签发，必须在接口响应轮换 Cookie 之前快照。
@@ -376,7 +489,7 @@ export function netdiskCookieStatus() {
   };
 }
 
-export async function resolveNetdisk(rawUrl, selectedFid, fallbackPasscode = '') {
+export async function resolveNetdisk(rawUrl, selectedFid, fallbackPasscode = '', qualityKey = '') {
   const parsed = parseNetdiskUrl(rawUrl, fallbackPasscode);
   let session = await getShareSession(parsed);
   let collected;
@@ -403,16 +516,28 @@ export async function resolveNetdisk(rawUrl, selectedFid, fallbackPasscode = '')
 
   let streamUrl = null;
   let playError = null;
+  let currentKey = 'original';
+  let qualities = [];
+  let hls = false;
   if (!cookieConfigured) {
     playError = `管理员尚未配置${profile.label} Cookie，暂时只能选择文件，无法站内播放`;
   } else {
     try {
-      streamUrl = await resolveDownloadUrl(session, selected);
+      const played = await resolveNetdiskStream(session, selected, qualityKey);
+      streamUrl = played.streamUrl;
+      currentKey = played.currentKey;
+      qualities = played.qualities;
+      hls = played.hls;
     } catch (error) {
-      playError = error.message || '获取播放地址失败';
-      shareCache.delete(session.key);
-      if (error.code === 31001 || /登录态|Cookie/.test(playError)) {
-        playError += '；请在本机 .env 更新对应 Cookie 后重启服务';
+      // 转码流失败时退回下载直链（旧接口，受账号等级的大文件限制）。
+      try {
+        streamUrl = await resolveDownloadUrl(session, selected);
+      } catch (downloadError) {
+        playError = downloadError.message || error.message || '获取播放地址失败';
+        shareCache.delete(session.key);
+        if (error.code === 31001 || /登录态|Cookie/.test(playError)) {
+          playError += '；请在本机 .env 更新对应 Cookie 后重启服务';
+        }
       }
     }
   }
@@ -433,8 +558,9 @@ export async function resolveNetdisk(rawUrl, selectedFid, fallbackPasscode = '')
     selectedFid: selected.fid,
     truncated,
     streamUrl,
-    currentKey: 'original',
-    qualities: [],
+    currentKey,
+    qualities,
+    hls,
     playError,
   };
 }

@@ -42,6 +42,7 @@ export default function PlayerPage() {
   const [qualityKey, setQualityKey] = useState(null);
   const [embedNote, setEmbedNote] = useState('');
   const seekOnLoadRef = useRef(0);
+  const hlsRef = useRef(null);
   const [netdisk, setNetdisk] = useState(null);
   const [netdiskFid, setNetdiskFid] = useState('');
   const [netdiskQueryFid, setNetdiskQueryFid] = useState('');
@@ -235,12 +236,19 @@ export default function PlayerPage() {
         try {
           const fidQuery = netdiskQueryFid ? `&fid=${encodeURIComponent(netdiskQueryFid)}` : '';
           const pwdQuery = source.extractCode ? `&pwd=${encodeURIComponent(source.extractCode)}` : '';
-          const result = await api(`/lookup/netdisk?url=${encodeURIComponent(source.url)}${fidQuery}${pwdQuery}`);
+          const qualityQuery = qualityKey ? `&quality=${encodeURIComponent(qualityKey)}` : '';
+          const result = await api(`/lookup/netdisk?url=${encodeURIComponent(source.url)}${fidQuery}${pwdQuery}${qualityQuery}`);
           if (cancelled) return;
           setNetdisk(result);
           setNetdiskFid(result.selectedFid || '');
           if (result.streamUrl) {
-            setStream({ src: result.streamUrl, qualities: [], currentKey: 'original', durationSeconds: null });
+            setStream({
+              src: result.streamUrl,
+              qualities: result.qualities || [],
+              currentKey: result.currentKey || 'original',
+              hls: result.hls === true,
+              durationSeconds: null,
+            });
             setEmbed(null);
             setEmbedNote('');
             setPlayerError('');
@@ -324,6 +332,41 @@ export default function PlayerPage() {
     prepare();
     return () => { cancelled = true; };
   }, [source, parsers, parserId, qualityKey, netdiskQueryFid, isNetdiskSource]);
+
+  // 网盘转码流是 HLS（m3u8/fmp4）：除 Safari 外的浏览器需要 hls.js 接管，普通 mp4 走原生 src。
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !stream?.hls || !stream.src) return undefined;
+    let cancelled = false;
+    (async () => {
+      try {
+        const { default: Hls } = await import('hls.js');
+        if (cancelled) return;
+        if (Hls.isSupported()) {
+          const instance = new Hls();
+          hlsRef.current = instance;
+          instance.on(Hls.Events.ERROR, (_event, payload) => {
+            if (payload?.fatal && !cancelled) {
+              setPlayerError('网盘视频流加载失败：可能是 Cookie 失效、地址过期或网络受限。可稍后重试、切换其他清晰度，或用本地播放器观看。');
+            }
+          });
+          instance.loadSource(stream.src);
+          instance.attachMedia(video);
+        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+          video.src = stream.src;
+        } else if (!cancelled) {
+          setPlayerError('当前浏览器不支持这种网盘视频流，请换用 Chrome / Safari，或下载后本地播放。');
+        }
+      } catch {
+        if (!cancelled) setPlayerError('播放组件加载失败，请刷新页面重试。');
+      }
+    })();
+    return () => {
+      cancelled = true;
+      hlsRef.current?.destroy?.();
+      hlsRef.current = null;
+    };
+  }, [stream?.hls, stream?.src]);
 
   function changeSource(nextSourceId) {
     if (String(nextSourceId) === String(sourceId)) return;
@@ -466,7 +509,7 @@ export default function PlayerPage() {
               <video
                 key={`${source.id}:${stream ? stream.currentKey : 'direct'}:${netdiskQueryFid || ''}`}
                 ref={videoRef}
-                src={stream ? stream.src : source.url}
+                src={stream ? (stream.hls ? undefined : stream.src) : source.url}
                 controls
                 playsInline
                 onLoadedMetadata={onLoadedMetadata}
@@ -535,7 +578,7 @@ export default function PlayerPage() {
               {source.platform === 'bilibili'
                 ? 'B 站真实流播放：已使用本机配置的 Cookie，可切换清晰度，进度自动保存。'
                 : isNetdiskSource
-                  ? `${netdisk?.providerLabel || '网盘'}原画播放：直链有时效，失效后重新打开本页即可；进度自动保存，可叠加本站字幕。`
+                  ? `${netdisk?.providerLabel || '网盘'}站内播放：可切换清晰度，直链有时效，失效后重新打开本页即可；进度自动保存。`
                   : '微博真实流播放：进度自动保存，可叠加本站字幕。'}
             </p>
           )}
