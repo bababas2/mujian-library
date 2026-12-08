@@ -256,7 +256,13 @@ export default function DashPlayer({ stream, videoRef, subtitle, onLoadedMetadat
         audioUrl: stream.audioUrl,
         videoCodecs: stream.videoCodecs,
         audioCodecs: stream.audioCodecs,
-        onFatal: (message) => { if (!cancelled) onError?.(message); },
+        onFatal: (message) => {
+          if (!cancelled) {
+            // eslint-disable-next-line no-console
+            console.error('[dash-player] fatal:', message);
+            onError?.(message);
+          }
+        },
       });
       engineRef.current = engine;
       engine.attach();

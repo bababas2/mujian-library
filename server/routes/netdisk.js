@@ -378,9 +378,11 @@ async function resolvePlaybackEntries(session, file) {
           hls: !/\.(mp4|m4v|mov|webm)(\?|$)/i.test(url),
         });
       }
+      console.log(`[netdisk] ${session.provider} file/v2/play fid=${file.fid} size=${file.size} 返回 ${list.length} 路流，可用 ${entries.length} 路：${entries.map((e) => `${e.label}${e.raw ? '(raw)' : ''}`).join(', ') || '无'}`);
       if (entries.length > 0) return entries;
     } catch (error) {
       lastError = error;
+      console.error(`[netdisk] ${session.provider} ${pathname} 失败（fid=${file.fid}，size=${file.size}）：code=${error.code ?? '-'} ${error.message || error}`);
     }
   }
   throw lastError || new Error('夸克没有返回这个视频的转码播放流（体积很大的文件可能尚未完成后台转码）');
@@ -457,7 +459,7 @@ async function resolveDownloadUrl(session, file) {
       try {
         const task = await apiRequest(session.provider, '/task', {
           jar: session.jar,
-          query: { task_id: taskId },
+          query: { task_id: taskId, retry_index: attempt },
         });
         downloadUrl = pickDownloadUrl(task.data) || pickDownloadUrl(task.data?.data);
         taskStatus = Number(task.data?.status);
@@ -548,9 +550,12 @@ export async function resolveNetdisk(rawUrl, selectedFid, fallbackPasscode = '',
     } catch (error) {
       // 转码流失败时退回下载直链：大文件对非会员会被限制（报 size limit），但管理员若是会员账号则能正常取链，
       // 因此不再按体积提前跳过，失败时把原因讲清楚。
+      console.error(`[netdisk] 转码流失败，尝试下载直链兜底（fid=${selected.fid}，size=${selected.size}）：${error.message || error}`);
       try {
         streamUrl = await resolveDownloadUrl(session, selected);
+        console.log(`[netdisk] 下载直链兜底成功（fid=${selected.fid}）`);
       } catch (downloadError) {
+        console.error(`[netdisk] 下载直链兜底也失败（fid=${selected.fid}）：${downloadError.message || downloadError}`);
         playError = downloadError.message || error.message || '获取播放地址失败';
         if (!/size limit|文件过大|准备下载直链/i.test(String(downloadError.message || ''))) {
           shareCache.delete(session.key);

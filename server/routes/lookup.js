@@ -315,12 +315,17 @@ async function resolveBilibiliStream(parsed, qnKey) {
 
   // 自动档：优先走 DASH（1080P+/4K），只有 DASH 拿不到或画质不高于 720P 时才回退 MP4。
   // 明确选择 d 档位时按用户选择；明确选择 m 档位时只走 MP4。
+  console.log(`[bilibili] ${parsed.bvid || `av${parsed.aid}`} p${parsed.page} 请求=${wanted} DASH 档位=[${dash ? [...dash.byQn.keys()].sort((a, b) => b - a).join(',') : '无'}]`);
   let attempt = null;
   if (dash) {
     const dashMax = Math.max(...dash.byQn.keys());
     if (dashQn || dashMax > 64) {
       const dashResult = await dash.pick(dashQn ? Number(dashQn) : null);
-      if (dashResult.videoUrl) return dashResult;
+      if (dashResult.videoUrl) {
+        console.log(`[bilibili] 使用 DASH ${dashResult.currentKey}`);
+        return dashResult;
+      }
+      console.warn(`[bilibili] DASH 取链失败：${dashResult.error}`);
       if (dashQn) return { error: dashResult.error };
       // 自动档 DASH 取链失败时继续尝试 MP4，而不是直接报错。
     }
@@ -384,6 +389,7 @@ async function bilibiliLoginValid() {
   const qualities = play.ok ? play.data?.data?.accept_quality : null;
   const valid = Array.isArray(qualities) && qualities.some((value) => Number(value) > 64);
   loginCheckCache = { at: Date.now(), valid };
+  console.log(`[bilibili] Cookie 登录态检测：${valid ? '有效' : '无效'}（返回档位 ${Array.isArray(qualities) ? qualities.join('/') : '无'}）`);
   return valid;
 }
 

@@ -41,6 +41,7 @@ export default function PlayerPage() {
   const [manualMinutes, setManualMinutes] = useState('');
   const [stream, setStream] = useState(null);
   const [qualityKey, setQualityKey] = useState(null);
+  const [dashFailed, setDashFailed] = useState(false);
   const [embedNote, setEmbedNote] = useState('');
   const seekOnLoadRef = useRef(0);
   const hlsRef = useRef(null);
@@ -221,6 +222,7 @@ export default function PlayerPage() {
     setEmbedNote('');
     setStream(null);
     setQualityKey(null);
+    setDashFailed(false);
     setManualMinutes('');
     setNetdisk(null);
     setNetdiskLoading(false);
@@ -295,6 +297,7 @@ export default function PlayerPage() {
             });
             setEmbed(null);
             setEmbedNote('');
+            setPlayerError('');
             return;
           }
           setStream(null);
@@ -524,8 +527,14 @@ export default function PlayerPage() {
                 onPause={() => { rememberPosition(); saveProgress(true); }}
                 onEnded={markWatched}
                 onError={(message) => {
-                  // DASH 流失败时自动退回内嵌播放器，而不是让用户停在报错画面。
-                  if (stream?.embedUrl) {
+                  // DASH 分片流播放失败时，先尝试 MP4 真实流（至少 1080P），最后再回退内嵌播放器。
+                  if (stream?.streamType === 'dash' && !dashFailed && source?.platform === 'bilibili') {
+                    setDashFailed(true);
+                    setPlayerError('DASH 分片加载失败，正在尝试 MP4 真实流…');
+                    setQualityKey('m80');
+                    return;
+                  }
+                  if (stream?.embedUrl && source?.platform === 'bilibili') {
                     setStream(null);
                     setEmbed({ kind: 'bilibili', src: stream.embedUrl, canonicalUrl: stream.canonicalUrl });
                     setMode('embed');
