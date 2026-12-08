@@ -373,7 +373,7 @@ router.get('/bilibili', async (req, res) => {
   if (!config.bilibiliCookie) {
     return res.json({ ...parsed, mode: 'embed', streamError: '未配置 B 站 Cookie，清晰度受限' });
   }
-  const wanted = /^(m\d+|d\d+)$/.test(String(req.query.qn || '')) ? String(req.query.qn) : 'auto';
+  const wanted = /^(m\d*|d\d*)$/.test(String(req.query.qn || '')) ? String(req.query.qn) : 'auto';
   const cacheKey = `${parsed.bvid || `av${parsed.aid}`}:${parsed.page}:${wanted}`;
   const cached = readStreamCache(cacheKey);
   if (cached) return res.json({ ...parsed, mode: 'stream', ...cached });

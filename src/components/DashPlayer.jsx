@@ -75,6 +75,7 @@ async function loadIndex(url, signal) {
 
     let offset = 0;
     let sidx = null;
+    let moovEnd = 0;
     let firstMoof = -1;
     let needMore = false;
     while (offset + 8 <= buffer.length) {
@@ -85,13 +86,14 @@ async function loadIndex(url, signal) {
         break;
       }
       if (offset + box.size > buffer.length) { needMore = true; break; }
+      if (box.type === 'moov') moovEnd = offset + box.size;
       if (box.type === 'sidx') sidx = parseSidx(buffer, offset);
       offset += box.size;
     }
     if (sidx && firstMoof >= 0) {
       return {
-        // 初始化解码器只需要 moov（以及前面的 ftyp 等），不能把 sidx/ssix 当媒体段追加。
-        init: buffer.slice(0, firstMoof),
+        // 初始化解码器只需要 ftyp + moov；sidx/ssix 是索引，不能当媒体段追加。
+        init: buffer.slice(0, moovEnd || firstMoof),
         ...sidx,
       };
     }
