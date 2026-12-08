@@ -8,6 +8,7 @@ import { api, downloadFile } from '../lib/api.js';
 import { useToast } from '../context/ToastContext.jsx';
 import Spinner from '../components/Spinner.jsx';
 import EmptyState from '../components/EmptyState.jsx';
+import DashPlayer from '../components/DashPlayer.jsx';
 import { SourceStatusBadge } from '../components/StatusBadge.jsx';
 import { episodeFullLabel, formatSeconds, formatFileSize } from '../lib/format.js';
 import { EMBED_PLATFORMS, PLATFORM_LABELS, buildParserSrc } from '../lib/constants.js';
@@ -276,9 +277,14 @@ export default function PlayerPage() {
             setEmbedError('这个 B 站链接（番剧等）暂不支持站内播放，请前往原平台观看。');
             return;
           }
-          if (result.mode === 'stream' && result.streamUrl) {
+          if (result.mode === 'stream' && (result.streamUrl || result.videoUrl)) {
             setStream({
               src: result.streamUrl,
+              streamType: result.streamType || 'mp4',
+              videoUrl: result.videoUrl,
+              audioUrl: result.audioUrl,
+              videoCodecs: result.videoCodecs,
+              audioCodecs: result.audioCodecs,
               qualities: result.qualities || [],
               currentKey: result.currentKey,
               durationSeconds: result.durationSeconds,
@@ -507,7 +513,29 @@ export default function PlayerPage() {
       <div className="player-layout">
         <div className="player-main">
           <div className="video-shell">
-            {source?.platform === 'direct' || stream ? (
+            {stream?.streamType === 'dash' ? (
+              <DashPlayer
+                key={`${source.id}:${stream.currentKey}:${netdiskQueryFid || ''}`}
+                stream={stream}
+                videoRef={videoRef}
+                subtitle={subtitle}
+                onLoadedMetadata={onLoadedMetadata}
+                onTimeUpdate={onTimeUpdate}
+                onPause={() => { rememberPosition(); saveProgress(true); }}
+                onEnded={markWatched}
+                onError={(message) => {
+                  // DASH 流失败时自动退回内嵌播放器，而不是让用户停在报错画面。
+                  if (stream?.embedUrl) {
+                    setStream(null);
+                    setEmbed({ kind: 'bilibili', src: stream.embedUrl, canonicalUrl: stream.canonicalUrl });
+                    setMode('embed');
+                    setEmbedNote('高清分片流加载失败，已自动切换为内嵌播放（清晰度与倍速受限）。');
+                    return;
+                  }
+                  setPlayerError(message || 'B 站视频流加载失败：可能是 Cookie 已失效、地址过期或网络受限。');
+                }}
+              />
+            ) : source?.platform === 'direct' || stream ? (
               <video
                 key={`${source.id}:${stream ? stream.currentKey : 'direct'}:${netdiskQueryFid || ''}`}
                 ref={videoRef}

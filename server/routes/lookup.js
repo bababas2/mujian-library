@@ -138,13 +138,23 @@ async function probeStreamUrl(url, { referer, cookie }) {
   return { ok: false, status: 0, host: safeHostOf(current) };
 }
 
-async function buildBilibiliStream(parsed, cid, requested, platform, meta) {
+function qnLabelsOf(data) {
+  const descriptions = Array.isArray(data.accept_description) ? data.accept_description : [];
+  const map = new Map();
+  (Array.isArray(data.accept_quality) ? data.accept_quality : []).forEach((value, index) => {
+    map.set(Number(value), String(descriptions[index] || `${value}P`));
+  });
+  return map;
+}
+
+/** MP4 直链模式（durl）：单文件、浏览器原生播放，清晰度上限受 MP4 编码限制。 */
+async function buildBilibiliStream(parsed, cid, qnNumber, platform, meta) {
   const base = config.bilibiliApiBase.replace(/\/+$/, '');
   const query = parsed.bvid ? `bvid=${parsed.bvid}` : `aid=${parsed.aid}`;
   const cookie = config.bilibiliCookie;
   // platform=pc 在登录 Cookie 下可拿到 1080P 的 MP4；html5 最高只有 720P，作为兜底链路。
   const play = await fetchJson(
-    `${base}/x/player/playurl?${query}&cid=${cid}&qn=${requested}&fnval=1&fnver=0&fourk=1&platform=${platform}&high_quality=1`,
+    `${base}/x/player/playurl?${query}&cid=${cid}&qn=${qnNumber}&fnval=1&fnver=0&fourk=1&platform=${platform}&high_quality=1`,
     { referer: BILIBILI_REFERER, cookie },
   );
   const data = play.ok ? play.data?.data : null;
@@ -176,14 +186,91 @@ async function buildBilibiliStream(parsed, cid, requested, platform, meta) {
     .filter((item) => /^\d+$/.test(item.key) && Number(item.key) > 0);
   const timelength = Number(data.timelength);
   const durationSeconds = timelength > 0 ? timelength / 1000 : Number(meta?.duration) || 0;
+  const quality = Number(data.quality) || Number(qnNumber);
+  const labels = qnLabelsOf(data);
   return {
+    streamType: 'mp4',
     // provider 标记让代理对第三方边缘 CDN 域名也补上 B 站 Referer（无 Referer 会 403）。
     streamUrl: `/api/proxy/stream?token=${encodeURIComponent(signStreamUrl(chosen, { provider: 'bilibili' }))}`,
-    currentKey: String(data.quality || requested),
-    qualities,
+    currentKey: `m${quality}`,
+    qualities: [{ key: `m${quality}`, label: `${labels.get(quality) || `${quality}P`} · MP4` }],
     durationSeconds: durationSeconds > 0 ? durationSeconds : null,
     videoTitle: meta?.title || '',
     posterUrl: meta?.pic || '',
+  };
+}
+
+/**
+ * DASH 分片模式（fnval=16）：1080P+/4K 的唯一来源，音视频分离的 fMP4 流（m4s）。
+ * 每个清晰度可能同时有 H.265/H.264 两路，优先 H.264（MSE 兼容性最好）。
+ * 返回 pick(qn) 在真正选定档位时才做节点探测与签名，避免浪费请求。
+ */
+async function buildBilibiliDash(parsed, cid, meta) {
+  const base = config.bilibiliApiBase.replace(/\/+$/, '');
+  const query = parsed.bvid ? `bvid=${parsed.bvid}` : `aid=${parsed.aid}`;
+  const cookie = config.bilibiliCookie;
+  const play = await fetchJson(
+    `${base}/x/player/playurl?${query}&cid=${cid}&qn=120&fnval=16&fnver=0&fourk=1&platform=pc&high_quality=1`,
+    { referer: BILIBILI_REFERER, cookie },
+  );
+  const data = play.ok ? play.data?.data : null;
+  const dash = data?.dash;
+  if (!dash || !Array.isArray(dash.video) || dash.video.length === 0 || !Array.isArray(dash.audio) || dash.audio.length === 0) {
+    return { error: 'B 站没有返回 DASH 分片流' };
+  }
+  const labels = qnLabelsOf(data);
+  const codecRank = (item) => (/avc1/i.test(String(item.codecs)) ? 0 : /hev1|hvc1/i.test(String(item.codecs)) ? 1 : 2);
+  const byQn = new Map();
+  for (const item of dash.video) {
+    const qn = Number(item.id);
+    if (!qn || !item.base_url) continue;
+    const prev = byQn.get(qn);
+    if (!prev || codecRank(item) < codecRank(prev)) byQn.set(qn, item);
+  }
+  if (byQn.size === 0) return { error: 'B 站 DASH 流缺少可用的视频档位' };
+  const audio = dash.audio.slice().sort((a, b) => Number(b.bandwidth) - Number(a.bandwidth))[0];
+  if (!audio?.base_url) return { error: 'B 站 DASH 流缺少可用的音频轨' };
+
+  const qualities = [...byQn.keys()].sort((a, b) => b - a).map((qn) => ({ key: `d${qn}`, label: labels.get(qn) || `${qn}P` }));
+  const timelength = Number(data.timelength);
+  const durationSeconds = timelength > 0 ? timelength / 1000 : Number(meta?.duration) || 0;
+
+  const pickReachable = async (entry) => {
+    const candidates = [entry.base_url, ...(Array.isArray(entry.backup_url) ? entry.backup_url : [])]
+      .map((item) => String(item).trim())
+      .filter(Boolean)
+      .slice(0, 3);
+    for (const candidate of candidates) {
+      const probe = await probeStreamUrl(candidate, { referer: BILIBILI_REFERER, cookie });
+      if (probe.ok) return candidate;
+    }
+    return null;
+  };
+
+  return {
+    byQn,
+    qualities,
+    async pick(qn) {
+      const video = (qn && byQn.get(qn)) || byQn.get(Math.max(...byQn.keys()));
+      if (!video) return { error: '没有找到这一清晰度的 DASH 分片' };
+      const [videoUrl, audioUrl] = await Promise.all([
+        pickReachable(video),
+        pickReachable(audio).then((url) => url || audio.base_url),
+      ]);
+      if (!videoUrl) return { error: 'B 站 DASH 节点不可用，可稍后重试' };
+      return {
+        streamType: 'dash',
+        videoUrl: `/api/proxy/stream?token=${encodeURIComponent(signStreamUrl(videoUrl, { provider: 'bilibili' }))}`,
+        audioUrl: `/api/proxy/stream?token=${encodeURIComponent(signStreamUrl(audioUrl, { provider: 'bilibili' }))}`,
+        videoCodecs: String(video.codecs || ''),
+        audioCodecs: String(audio.codecs || ''),
+        currentKey: `d${video.id}`,
+        qualities,
+        durationSeconds: durationSeconds > 0 ? durationSeconds : null,
+        videoTitle: meta?.title || '',
+        posterUrl: meta?.pic || '',
+      };
+    },
   };
 }
 
@@ -216,12 +303,37 @@ async function resolveBilibiliStream(parsed, qnKey) {
   if (!cid) {
     return { error: view.ok ? '无法读取这个分 P 的信息' : '无法读取 B 站视频信息（接口被风控或 Cookie 失效）' };
   }
-  const requested = /^\d+$/.test(String(qnKey || '')) ? String(qnKey) : '80';
-  const attempt = await buildBilibiliStream(parsed, cid, requested, 'pc', meta);
-  if (attempt.streamUrl) return attempt;
-  // PC 接口/节点全部不可用时退回 html5 链路（就是你之前能播的最高 720P 那条），保证至少能看。
-  const fallback = await buildBilibiliStream(parsed, cid, requested, 'html5', meta);
-  return fallback.streamUrl ? fallback : attempt;
+
+  const wanted = String(qnKey || 'auto');
+  const dash = wanted.startsWith('m') ? null : await buildBilibiliDash(parsed, cid, meta).catch(() => null);
+  const dashQn = wanted.match(/^d(\d+)$/)?.[1];
+  const mp4Qn = wanted.match(/^[md](\d+)$/)?.[1] || (/^\d+$/.test(wanted) ? wanted : '80');
+
+  // 自动档：先拿 MP4 直链（快），DASH 最高档清晰度更高时才默认 DASH。
+  let attempt = null;
+  if (!dashQn) {
+    attempt = await buildBilibiliStream(parsed, cid, mp4Qn, 'pc', meta);
+    if (!attempt.streamUrl) {
+      // PC 接口/节点全部不可用时退回 html5 链路（最高 720P），保证至少能看。
+      const fallback = await buildBilibiliStream(parsed, cid, mp4Qn, 'html5', meta);
+      if (fallback.streamUrl) attempt = fallback;
+    }
+  }
+
+  if (dash) {
+    const dashMax = Math.max(...dash.byQn.keys());
+    const mp4Quality = attempt?.streamUrl && attempt.currentKey ? Number(attempt.currentKey.slice(1)) : 0;
+    if (dashQn || !attempt?.streamUrl || dashMax > mp4Quality) {
+      const dashResult = await dash.pick(dashQn ? Number(dashQn) : null);
+      if (dashResult.videoUrl) return dashResult;
+      if (dashQn) return { error: dashResult.error };
+    }
+    if (attempt?.streamUrl) {
+      attempt.qualities = [...(attempt.qualities || []), ...dash.qualities.filter((item) => !attempt.qualities.some((q) => q.key === item.key))];
+    }
+  }
+  if (attempt?.streamUrl) return attempt;
+  return { error: attempt?.error || dash?.error || '无法获取 B 站播放地址' };
 }
 
 router.get('/bilibili', async (req, res) => {
@@ -239,12 +351,12 @@ router.get('/bilibili', async (req, res) => {
   if (!config.bilibiliCookie) {
     return res.json({ ...parsed, mode: 'embed', streamError: '未配置 B 站 Cookie，清晰度受限' });
   }
-  const wanted = /^\d+$/.test(String(req.query.qn || '')) ? String(req.query.qn) : '80';
+  const wanted = /^(m\d+|d\d+)$/.test(String(req.query.qn || '')) ? String(req.query.qn) : 'auto';
   const cacheKey = `${parsed.bvid || `av${parsed.aid}`}:${parsed.page}:${wanted}`;
   const cached = readStreamCache(cacheKey);
   if (cached) return res.json({ ...parsed, mode: 'stream', ...cached });
   const stream = await resolveBilibiliStream(parsed, wanted);
-  if (stream.streamUrl) {
+  if (stream.streamUrl || stream.videoUrl) {
     writeStreamCache(cacheKey, stream);
     return res.json({ ...parsed, mode: 'stream', ...stream });
   }
