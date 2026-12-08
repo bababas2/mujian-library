@@ -11,6 +11,20 @@ try {
 
 const dataDir = path.resolve(root, process.env.DATA_DIR || 'data');
 const listEnv = (value) => String(value || '').split(',').map((item) => item.trim()).filter(Boolean);
+// 兼容三种常见粘贴方式：整段 Cookie、带 “Cookie:” 前缀、被引号包裹或换行拼接。
+const cleanCookie = (value) => {
+  let text = String(value || '').trim();
+  if (!text) return '';
+  text = text.replace(/^cookie\s*:\s*/i, '').trim();
+  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
+    text = text.slice(1, -1);
+  }
+  return text.replace(/\r?\n/g, '; ').replace(/\s*;\s*/g, '; ').trim();
+};
+const bilibiliCookie = cleanCookie(process.env.BILIBILI_COOKIE);
+const weiboCookie = cleanCookie(process.env.WEIBO_COOKIE);
+const quarkCookie = cleanCookie(process.env.QUARK_COOKIE);
+const ucCookie = cleanCookie(process.env.UC_COOKIE);
 const developmentSecret = 'local-development-session-secret-change-me';
 const sessionSecret = process.env.SESSION_SECRET || developmentSecret;
 const isProduction = process.env.NODE_ENV === 'production';
@@ -41,16 +55,16 @@ export const config = {
   sessionDays: 30,
   maxSubtitleSize: 20 * 1024 * 1024,
   // B 站登录 Cookie（SESSDATA 值或整段 Cookie）。配置后 B 站来源改用真实流播放并可切换清晰度。
-  bilibiliCookie: (process.env.BILIBILI_COOKIE || '').trim(),
+  bilibiliCookie: bilibiliCookie && !bilibiliCookie.includes('=') ? `SESSDATA=${bilibiliCookie}` : bilibiliCookie,
   bilibiliApiBase: (process.env.BILIBILI_API_BASE || 'https://api.bilibili.com').trim(),
   // 额外允许代理的流媒体域名（逗号分隔），默认只允许 B 站与微博的视频 CDN。
   streamProxyAllowHosts: listEnv(process.env.STREAM_PROXY_ALLOW_HOSTS),
   // 微博登录 Cookie（整段 Cookie，可选）。配置后微博视频解析在公开接口失败时会带上 Cookie 重试。
-  weiboCookie: (process.env.WEIBO_COOKIE || '').trim(),
+  weiboCookie,
   weiboApiBase: (process.env.WEIBO_API_BASE || 'https://m.weibo.cn').trim(),
   // 夸克 / UC 网盘登录 Cookie（整段 Cookie）。分享列表可匿名读取，取下载直链必须登录态。
-  quarkCookie: (process.env.QUARK_COOKIE || '').trim(),
-  ucCookie: (process.env.UC_COOKIE || '').trim(),
+  quarkCookie,
+  ucCookie,
   quarkApiBase: (process.env.QUARK_API_BASE || 'https://drive-pc.quark.cn').trim(),
   ucApiBase: (process.env.UC_API_BASE || 'https://pc-api.uc.cn').trim(),
 };

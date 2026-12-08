@@ -105,7 +105,8 @@ async function resolveBilibiliStream(parsed, qnKey) {
   if (!cid) return { error: '无法读取这个分 P 的信息' };
   const requested = /^\d+$/.test(String(qnKey || '')) ? String(qnKey) : '80';
   const play = await fetchJson(
-    `${base}/x/player/playurl?${query}&cid=${cid}&qn=${requested}&fnval=1&platform=html5&high_quality=1`,
+    // platform=html5 会被 B 站限制在 720P；改用 pc 端接口，登录 Cookie 下可获得 1080P 的 MP4 直链。
+    `${base}/x/player/playurl?${query}&cid=${cid}&qn=${requested}&fnval=1&fnver=0&fourk=1&platform=pc&high_quality=1`,
     { referer: BILIBILI_REFERER, cookie },
   );
   const data = play.ok ? play.data?.data : null;

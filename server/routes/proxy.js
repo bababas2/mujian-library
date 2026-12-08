@@ -46,11 +46,19 @@ router.get('/stream', async (req, res) => {
   try {
     // 手动跟随重定向，每一跳都重新校验域名白名单，避免重定向成为 SSRF 跳板。
     for (let hop = 0; hop <= 4; hop += 1) {
-      upstream = await fetch(currentTarget, {
-        headers: buildHeaders(currentTarget),
-        redirect: 'manual',
-        signal: AbortSignal.timeout(20000),
-      });
+      // 超时只约束“建立连接并拿到响应头”，不能覆盖整个响应体：
+      // 否则视频播到 20 秒时上游连接会被强制中断，表现为画面卡住不动。
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20000);
+      try {
+        upstream = await fetch(currentTarget, {
+          headers: buildHeaders(currentTarget),
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
       if ([301, 302, 303, 307, 308].includes(upstream.status)) {
         const location = upstream.headers.get('location');
         upstream.body?.cancel?.();
