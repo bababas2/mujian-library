@@ -324,32 +324,33 @@ async function resolveBilibiliStream(parsed, qnKey) {
   const wanted = String(qnKey || 'auto');
   const dash = wanted.startsWith('m') ? null : await buildBilibiliDash(parsed, cid, meta).catch(() => null);
   const dashQn = wanted.match(/^d(\d+)$/)?.[1];
+  const dashOnly = wanted === 'd';
   const mp4Qn = wanted.match(/^[md](\d+)$/)?.[1] || (/^\d+$/.test(wanted) ? wanted : '80');
 
-  // 自动档：优先走 DASH（1080P+/4K），只有 DASH 拿不到或画质不高于 720P 时才回退 MP4。
-  // 明确选择 d 档位时按用户选择；明确选择 m 档位时只走 MP4。
   console.log(`[bilibili] ${parsed.bvid || `av${parsed.aid}`} p${parsed.page} 请求=${wanted} DASH 档位=[${dash ? [...dash.byQn.keys()].sort((a, b) => b - a).join(',') : '无'}]`);
-  let attempt = null;
-  if (dash) {
-    const dashMax = Math.max(...dash.byQn.keys());
-    if (dashQn || dashMax > 64) {
-      const dashResult = await dash.pick(dashQn ? Number(dashQn) : null);
-      if (dashResult.videoUrl) {
-        console.log(`[bilibili] 使用 DASH ${dashResult.currentKey}`);
-        return dashResult;
-      }
-      console.warn(`[bilibili] DASH 取链失败：${dashResult.error}`);
-      if (dashQn) return { error: dashResult.error };
-      // 自动档 DASH 取链失败时继续尝试 MP4，而不是直接报错。
+
+  // 明确选择 DASH（d / d数字）时才走分片引擎；自动档一律以 MP4 直链打底（兼容性最好），
+  // 并把 DASH 档位合并进清晰度列表供用户手动切换（选择后由播放页回退链兜底）。
+  if (dash && (dashQn || dashOnly)) {
+    const dashResult = await dash.pick(dashQn ? Number(dashQn) : null);
+    if (dashResult.videoUrl) {
+      console.log(`[bilibili] 使用 DASH ${dashResult.currentKey}`);
+      return dashResult;
     }
+    console.warn(`[bilibili] DASH 取链失败：${dashResult.error}`);
+    return { error: dashResult.error };
   }
 
-  if (!dashQn) {
+  let attempt = null;
+  if (!dashQn && !dashOnly) {
     attempt = await buildBilibiliStream(parsed, cid, mp4Qn, 'pc', meta);
     if (!attempt.streamUrl) {
       // PC 接口/节点全部不可用时退回 html5 链路（最高 720P），保证至少能看。
       const fallback = await buildBilibiliStream(parsed, cid, mp4Qn, 'html5', meta);
       if (fallback.streamUrl) attempt = fallback;
+    }
+    if (attempt.streamUrl && dash) {
+      attempt.qualities = [...(attempt.qualities || []), ...dash.qualities.filter((item) => !attempt.qualities.some((q) => q.key === item.key))];
     }
   }
 

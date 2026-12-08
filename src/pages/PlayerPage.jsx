@@ -372,11 +372,20 @@ export default function PlayerPage() {
           hlsRef.current = instance;
           instance.on(Hls.Events.ERROR, (_event, payload) => {
             if (payload?.fatal && !cancelled) {
-              setPlayerError('网盘视频流加载失败：可能是 Cookie 失效、地址过期或网络受限。可稍后重试、切换其他清晰度，或用本地播放器观看。');
+              const detail = payload?.response?.code ? `HTTP ${payload.response.code}` : (payload?.details || '未知原因');
+              // eslint-disable-next-line no-console
+              console.error('[hls] fatal:', payload?.details, payload?.response?.code, payload?.response?.text);
+              setPlayerError(`网盘视频流加载失败（${detail}）：可把「播放方式」切换为下载直链、更换清晰度，或稍后重试。`);
             }
           });
           instance.loadSource(stream.src);
           instance.attachMedia(video);
+          // 看门狗：15 秒仍无可播放数据时给出明确提示（转码流挂死不会触发 hls 报错）。
+          setTimeout(() => {
+            if (!cancelled && video.readyState < 2 && !video.error) {
+              setPlayerError('网盘视频流长时间未开始缓冲：请把「播放方式」切换为下载直链，或更换清晰度重试。');
+            }
+          }, 15000);
         } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
           video.src = stream.src;
         } else if (!cancelled) {
