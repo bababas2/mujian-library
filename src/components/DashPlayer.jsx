@@ -209,6 +209,14 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
         await append(tracks.v, tracks.v.init);
         await append(tracks.a, tracks.a.init);
         pumpAll();
+        // 看门狗：初始化成功但 15 秒后仍没有任何可播放数据（典型场景：4K 档只有
+        // HEVC 编码而浏览器无法解码、或分片请求挂死），触发 fatal 让播放页自动回退，
+        // 而不是停在黑屏画面。
+        setTimeout(() => {
+          if (!controller.signal.aborted && video.readyState < 2 && !video.error) {
+            onFatal('DASH 分片长时间未缓冲到可播放数据（该档位编码可能不受支持），正在尝试其他方式');
+          }
+        }, 15000);
       } catch (error) {
         if (!controller.signal.aborted) onFatal(`DASH 初始化失败：${error.message}`);
       }
@@ -285,6 +293,7 @@ export default function DashPlayer({ stream, videoRef, subtitle, onLoadedMetadat
       onTimeUpdate={onTimeUpdate}
       onPause={onPause}
       onEnded={onEnded}
+      onError={() => onError?.('视频解码失败：当前清晰度的编码可能不受浏览器支持')}
     >
       {subtitle && <track key={subtitle.id} kind="subtitles" src={`/api/subtitles/${subtitle.id}/vtt`} srcLang={subtitle.language} label={`${subtitle.groupName || '字幕'} ${subtitle.variant === 'traditional' ? '繁体' : ''}`} default />}
       你的浏览器不支持 HTML5 视频播放。

@@ -233,7 +233,10 @@ async function buildBilibiliDash(parsed, cid, meta) {
   const audio = dash.audio.slice().sort((a, b) => Number(b.bandwidth) - Number(a.bandwidth))[0];
   if (!audio?.base_url) return { error: 'B 站 DASH 流缺少可用的音频轨' };
 
-  const qualities = [...byQn.keys()].sort((a, b) => b - a).map((qn) => ({ key: `d${qn}`, label: labels.get(qn) || `${qn}P` }));
+  const qualities = [...byQn.keys()].sort((a, b) => b - a).map((qn) => {
+    const hevc = /hev1|hvc1/i.test(String(byQn.get(qn).codecs));
+    return { key: `d${qn}`, label: `${labels.get(qn) || `${qn}P`}${hevc ? '（HEVC）' : ''}` };
+  });
   const timelength = Number(data.timelength);
   const durationSeconds = timelength > 0 ? timelength / 1000 : Number(meta?.duration) || 0;
 
@@ -255,7 +258,17 @@ async function buildBilibiliDash(parsed, cid, meta) {
     byQn,
     qualities,
     async pick(qn) {
-      const video = (qn && byQn.get(qn)) || byQn.get(Math.max(...byQn.keys()));
+      // 未指定档位时优先选 H.264（avc1）：MSE 兼容性最好，4K 档常常只有 HEVC，
+      // 盲选最高档会导致初始化成功但解码黑屏，宁可选 AVC 的 1080P。
+      const keys = [...byQn.keys()];
+      let target = null;
+      if (qn && byQn.get(qn)) {
+        target = qn;
+      } else {
+        const avcKeys = keys.filter((key) => /avc1/i.test(String(byQn.get(key).codecs)));
+        target = avcKeys.length ? Math.max(...avcKeys) : Math.max(...keys);
+      }
+      const video = byQn.get(target);
       if (!video) return { error: '没有找到这一清晰度的 DASH 分片' };
       const [videoUrl, audioUrl] = await Promise.all([
         pickReachable(video),

@@ -97,6 +97,11 @@ export async function streamUrlAllowed(target, { provider } = {}) {
     if (parsed.protocol === 'http:' && !matchesSuffix(host, DEFAULT_STREAM_SUFFIXES)) return false;
     return isPublicHost(host);
   }
+  // 网盘转码流的 m3u8 分片可能落在任意 CDN 子域（不限于 *.quark.cn / *.uc.cn），
+  // 与 B 站同样对待：https + 公网地址放行，靠 HMAC 签名保证地址只来自网盘 API 返回的链路。
+  if ((provider === 'quark' || provider === 'uc') && parsed.protocol === 'https:') {
+    return isPublicHost(host);
+  }
   if (parsed.protocol === 'https:') {
     return matchesSuffix(host, DEFAULT_STREAM_SUFFIXES)
       || matchesSuffix(host, WEIBO_STREAM_SUFFIXES)

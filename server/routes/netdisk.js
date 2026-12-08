@@ -540,6 +540,16 @@ export async function resolveNetdisk(rawUrl, selectedFid, fallbackPasscode = '',
   let hls = false;
   if (!cookieConfigured) {
     playError = `管理员尚未配置${profile.label} Cookie，暂时只能选择文件，无法站内播放`;
+  } else if (String(qualityKey || '').toLowerCase() === 'download') {
+    // 手动指定的下载直链模式：转码流可用但播放失败时，可在页面里直接切到直链。
+    try {
+      streamUrl = await resolveDownloadUrl(session, selected);
+      currentKey = 'download';
+      console.log(`[netdisk] 手动下载直链模式成功（fid=${selected.fid}）`);
+    } catch (downloadError) {
+      console.error(`[netdisk] 手动下载直链模式失败（fid=${selected.fid}）：${downloadError.message || downloadError}`);
+      playError = `${downloadError.message || '获取下载直链失败'}${/登录态|Cookie/i.test(String(downloadError.message || '')) ? '；请在本机 .env 更新对应 Cookie 后重启服务' : ''}`;
+    }
   } else {
     try {
       const played = await resolveNetdiskStream(session, selected, qualityKey);

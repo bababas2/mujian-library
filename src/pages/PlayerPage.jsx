@@ -42,6 +42,8 @@ export default function PlayerPage() {
   const [stream, setStream] = useState(null);
   const [qualityKey, setQualityKey] = useState(null);
   const [dashFailed, setDashFailed] = useState(false);
+  const [bilibiliMode, setBilibiliMode] = useState(() => localStorage.getItem('screening.bilibiliMode') || 'auto');
+  const [netdiskMode, setNetdiskMode] = useState('transcode');
   const [embedNote, setEmbedNote] = useState('');
   const seekOnLoadRef = useRef(0);
   const hlsRef = useRef(null);
@@ -239,7 +241,9 @@ export default function PlayerPage() {
         try {
           const fidQuery = netdiskQueryFid ? `&fid=${encodeURIComponent(netdiskQueryFid)}` : '';
           const pwdQuery = source.extractCode ? `&pwd=${encodeURIComponent(source.extractCode)}` : '';
-          const qualityQuery = qualityKey ? `&quality=${encodeURIComponent(qualityKey)}` : '';
+          const qualityQuery = netdiskMode === 'download'
+            ? '&quality=download'
+            : (qualityKey ? `&quality=${encodeURIComponent(qualityKey)}` : '');
           const result = await api(`/lookup/netdisk?url=${encodeURIComponent(source.url)}${fidQuery}${pwdQuery}${qualityQuery}`);
           if (cancelled) return;
           setNetdisk(result);
@@ -272,11 +276,21 @@ export default function PlayerPage() {
       }
       if (source.platform === 'bilibili') {
         try {
-          const query = qualityKey ? `&qn=${encodeURIComponent(qualityKey)}` : '';
+          // 播放方式：auto=服务端自动选（DASH 优先、H.264 优先）；d=强制 DASH 分片；
+          // m80=MP4 直链（≤1080P）；embed=官方内嵌播放器。手动选过的清晰度优先于方式。
+          const qnParam = qualityKey ? String(qualityKey) : (bilibiliMode === 'dash' ? 'd' : bilibiliMode === 'mp4' ? 'm80' : '');
+          const query = qnParam ? `&qn=${encodeURIComponent(qnParam)}` : '';
           const result = await api(`/lookup/bilibili?url=${encodeURIComponent(source.url)}${query}`);
           if (cancelled) return;
           if (result.supported === false) {
             setEmbedError('这个 B 站链接（番剧等）暂不支持站内播放，请前往原平台观看。');
+            return;
+          }
+          if (bilibiliMode === 'embed' && result.embedUrl) {
+            setStream(null);
+            setEmbed({ kind: 'bilibili', src: result.embedUrl, canonicalUrl: result.canonicalUrl });
+            setMode('embed');
+            setEmbedNote('使用 B 站官方内嵌播放器，清晰度与倍速由 B 站控制。');
             return;
           }
           if (result.mode === 'stream' && (result.streamUrl || result.videoUrl)) {
@@ -342,7 +356,7 @@ export default function PlayerPage() {
     }
     prepare();
     return () => { cancelled = true; };
-  }, [source, parsers, parserId, qualityKey, netdiskQueryFid, isNetdiskSource]);
+  }, [source, parsers, parserId, qualityKey, bilibiliMode, netdiskMode, netdiskQueryFid, isNetdiskSource]);
 
   // 网盘转码流是 HLS（m3u8/fmp4）：除 Safari 外的浏览器需要 hls.js 接管，普通 mp4 走原生 src。
   useEffect(() => {
@@ -482,7 +496,37 @@ export default function PlayerPage() {
     seekOnLoadRef.current = Number.isFinite(video?.currentTime) ? video.currentTime : 0;
     resumedRef.current = false;
     lastSaved.current = 0;
+    setDashFailed(false);
     setQualityKey(String(nextKey));
+  }
+
+  function changeBilibiliMode(nextMode) {
+    if (String(nextMode) === String(bilibiliMode)) return;
+    const video = videoRef.current;
+    seekOnLoadRef.current = Number.isFinite(video?.currentTime) ? video.currentTime : 0;
+    resumedRef.current = false;
+    lastSaved.current = 0;
+    setPlayerError('');
+    setStream(null);
+    setEmbed(null);
+    setEmbedError('');
+    setEmbedNote('');
+    setQualityKey(null);
+    setDashFailed(false);
+    setBilibiliMode(String(nextMode));
+    localStorage.setItem('screening.bilibiliMode', String(nextMode));
+  }
+
+  function changeNetdiskMode(nextMode) {
+    if (String(nextMode) === String(netdiskMode)) return;
+    const video = videoRef.current;
+    seekOnLoadRef.current = Number.isFinite(video?.currentTime) ? video.currentTime : 0;
+    resumedRef.current = false;
+    lastSaved.current = 0;
+    setPlayerError('');
+    setStream(null);
+    setQualityKey(null);
+    setNetdiskMode(String(nextMode));
   }
 
   function changeNetdiskFile(nextFid) {
@@ -642,6 +686,13 @@ export default function PlayerPage() {
                   ))}
                 </select>
               </label>
+              <label>
+                <span>播放方式</span>
+                <select value={netdiskMode} onChange={(e) => changeNetdiskMode(e.target.value)} disabled={netdiskLoading}>
+                  <option value="transcode">转码播放（推荐）</option>
+                  <option value="download">下载直链（大文件兜底）</option>
+                </select>
+              </label>
               {netdisk.truncated && <span className="muted">文件较多，仅扫描了部分目录，可直接选择已列出的文件。</span>}
               {!stream && netdisk.playError && <span className="netdisk-error-text">{netdisk.playError}</span>}
             </div>
@@ -668,6 +719,14 @@ export default function PlayerPage() {
             <label><span>字幕</span><select value={subtitleId} onChange={(e) => setSubtitleId(e.target.value)} disabled={!playableSubtitles.length}><option value="">不加载字幕</option>{playableSubtitles.map((item) => <option key={item.id} value={item.id}>{item.groupName || '字幕'} · {item.variant === 'traditional' ? '繁体' : '简体'} · {item.format.toUpperCase()}</option>)}</select></label>
             {stream && stream.qualities.length > 0 && (
               <label><span>清晰度</span><select value={String(stream.currentKey)} onChange={(e) => changeQuality(e.target.value)}>{stream.qualities.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}</select></label>
+            )}
+            {source?.platform === 'bilibili' && (
+              <label><span>播放方式</span><select value={bilibiliMode} onChange={(e) => changeBilibiliMode(e.target.value)}>
+                <option value="auto">自动（分片优先）</option>
+                <option value="dash">DASH 分片（1080P/4K）</option>
+                <option value="mp4">MP4 直链（≤1080P）</option>
+                <option value="embed">官方内嵌播放器</option>
+              </select></label>
             )}
             <label><span>倍速</span><select value={speed} onChange={(e) => changeSpeed(e.target.value)} disabled={source?.platform !== 'direct' && !stream}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
             {source && <a href={source.url} target="_blank" rel="noreferrer" className="button button-ghost"><ExternalLink size={16} />外部打开</a>}
