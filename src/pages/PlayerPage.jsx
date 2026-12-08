@@ -551,7 +551,7 @@ export default function PlayerPage() {
                 <span className="external-player-icon"><ExternalLink size={34} /></span>
                 <h2>{source ? `前往${PLATFORM_LABELS[source.platform]}观看` : '这一集还没有可用片源'}</h2>
                 <p>{source ? (netdiskLoading
-                  ? '正在读取网盘分享文件…'
+                  ? '正在读取网盘分享文件…（多层目录或大文件首次解析可能要十几秒，之后 30 分钟内秒开）'
                   : mode === 'external' && embed ? '已切换到原平台观看，可随时切回站内观看。' : embedError || embedNote || '站内解析暂时不可用，可以前往原平台观看。') : '添加微博、B站、网盘或直链后，就可以在这里观看。'}</p>
                 {source && <a href={source.url} target="_blank" rel="noreferrer" className="button button-primary button-large">打开原平台<ExternalLink size={18} /></a>}
                 {!source && <Link to={`/titles/${episode.titleId}`} className="button button-primary">去添加片源</Link>}

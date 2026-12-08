@@ -43,7 +43,12 @@ const MAX_DEPTH = 3;
 const MAX_FOLDERS = 60;
 const MAX_ENTRIES = 800;
 const MAX_PAGE_SIZE = 100;
-const CACHE_TTL = 10 * 60 * 1000;
+// 列目录与播放地址的缓存时间：夸克转码地址有效期通常在 1 小时以上，
+// 加长缓存可以避免每次打开/换集都重新解析（多层目录的解析要几十秒）。
+const CACHE_TTL = 30 * 60 * 1000;
+// 非会员账号的分享直链下载大小限制（保守估计），超过则跳过下载兜底，避免白等后仍报错。
+const DOWNLOAD_SIZE_LIMIT = 300 * 1024 * 1024;
+const LIST_CONCURRENCY = 6;
 const shareCache = new Map();
 
 function isVideo(fileName) {
@@ -243,50 +248,55 @@ async function listDirectory(session, pdirFid) {
 async function collectVideoFiles(session) {
   if (session.files) return session.files;
   const files = [];
-  const queue = [{ fid: '0', path: '', depth: 0 }];
+  let queue = [{ fid: '0', path: '', depth: 0 }];
   const visited = new Set();
   let folderCount = 0;
   let truncated = false;
 
-  while (queue.length > 0) {
-    const folder = queue.shift();
-    if (visited.has(folder.fid)) continue;
-    visited.add(folder.fid);
-    let entries;
-    try {
-      entries = await listDirectory(session, folder.fid);
-    } catch (error) {
-      if (folder.depth === 0) throw new HttpError(502, shareErrorMessage(session.provider, error));
-      continue; // 某个子目录读取失败不影响其他视频
-    }
-    for (const item of entries) {
-      if (files.length >= MAX_ENTRIES || folderCount >= MAX_FOLDERS) {
-        truncated = true;
-        break;
+  // 逐层并发读取文件夹（夸克单个请求 1-2 秒，串行会让多层目录的解析慢到不可用）。
+  while (queue.length > 0 && !truncated) {
+    const batch = queue.splice(0, LIST_CONCURRENCY);
+    const outcomes = await Promise.all(batch.map(async (folder) => {
+      if (visited.has(folder.fid)) return { folder, entries: [] };
+      visited.add(folder.fid);
+      try {
+        return { folder, entries: await listDirectory(session, folder.fid) };
+      } catch (error) {
+        // 根目录读取失败仍然抛出（包装成可读的错误并触发 stoken 重试）；子目录失败不影响其他视频。
+        if (folder.depth === 0) throw new HttpError(502, shareErrorMessage(session.provider, error));
+        return { folder, entries: [] };
       }
-      const name = String(item.file_name || '').trim();
-      const fid = String(item.fid || '');
-      if (!name || !fid) continue;
-      const isDir = item.dir === true || item.file_type === 0;
-      if (isDir) {
-        if (folder.depth < MAX_DEPTH) {
-          folderCount += 1;
-          queue.push({ fid, path: folder.path ? `${folder.path} / ${name}` : name, depth: folder.depth + 1 });
-        } else {
+    }));
+    for (const { folder, entries } of outcomes) {
+      for (const item of entries) {
+        if (files.length >= MAX_ENTRIES || folderCount >= MAX_FOLDERS) {
           truncated = true;
+          break;
         }
-      } else if (isVideo(name)) {
-        files.push({
-          fid,
-          shareFidToken: String(item.share_fid_token || ''),
-          name,
-          path: folder.path,
-          size: formatSize(item.size),
-          duration: Number(item.duration) > 0 ? Number(item.duration) : null,
-        });
+        const name = String(item.file_name || '').trim();
+        const fid = String(item.fid || '');
+        if (!name || !fid) continue;
+        const isDir = item.dir === true || item.file_type === 0;
+        if (isDir) {
+          if (folder.depth < MAX_DEPTH) {
+            folderCount += 1;
+            queue.push({ fid, path: folder.path ? `${folder.path} / ${name}` : name, depth: folder.depth + 1 });
+          } else {
+            truncated = true;
+          }
+        } else if (isVideo(name)) {
+          files.push({
+            fid,
+            shareFidToken: String(item.share_fid_token || ''),
+            name,
+            path: folder.path,
+            size: formatSize(item.size),
+            duration: Number(item.duration) > 0 ? Number(item.duration) : null,
+          });
+        }
       }
+      if (truncated) break;
     }
-    if (truncated) break;
   }
 
   const result = { files, truncated };
@@ -312,7 +322,7 @@ const RESOLUTION_LABELS = { low: '流畅', normal: '标清', high: '高清', sup
 // 夸克 / UC 对分享文件的下载直链有账号等级限制（非会员大文件报 “download file size limit”，
 // UC 非会员甚至会换成宣传片），因此视频一律优先走 file/v2/play 的转码播放流，下载直链只作兜底。
 const playCache = new Map();
-const PLAY_CACHE_TTL = 5 * 60 * 1000;
+const PLAY_CACHE_TTL = 30 * 60 * 1000;
 const PLAY_CACHE_LIMIT = 200;
 
 function isBrowserFriendlyName(name) {
@@ -529,14 +539,19 @@ export async function resolveNetdisk(rawUrl, selectedFid, fallbackPasscode = '',
       qualities = played.qualities;
       hls = played.hls;
     } catch (error) {
-      // 转码流失败时退回下载直链（旧接口，受账号等级的大文件限制）。
-      try {
-        streamUrl = await resolveDownloadUrl(session, selected);
-      } catch (downloadError) {
-        playError = downloadError.message || error.message || '获取播放地址失败';
-        shareCache.delete(session.key);
-        if (error.code === 31001 || /登录态|Cookie/.test(playError)) {
-          playError += '；请在本机 .env 更新对应 Cookie 后重启服务';
+      // 转码流失败时的处理：
+      // 大文件对非会员必然拿不到下载直链，跳过兜底直接说明原因，避免白等十几秒后仍打不开。
+      if (Number(selected.size) > DOWNLOAD_SIZE_LIMIT) {
+        playError = '这个文件较大：夸克转码流暂时不可用（可能仍在后台转码），非会员账号也无法直链下载大文件。请稍后重试，或联系管理员更换分享';
+      } else {
+        try {
+          streamUrl = await resolveDownloadUrl(session, selected);
+        } catch (downloadError) {
+          playError = downloadError.message || error.message || '获取播放地址失败';
+          shareCache.delete(session.key);
+          if (error.code === 31001 || /登录态|Cookie/.test(playError)) {
+            playError += '；请在本机 .env 更新对应 Cookie 后重启服务';
+          }
         }
       }
     }
