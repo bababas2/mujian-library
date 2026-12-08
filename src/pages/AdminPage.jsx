@@ -185,9 +185,15 @@ export default function AdminPage() {
           </div>
         )}
         <p className="form-hint">第三方解析服务会看到来源链接与访问者 IP，请优先使用 https 接口；解析结果只在播放时实时使用，不会保存到数据库。</p>
-        <p className="form-hint">B 站 Cookie：{cookieStatus.bilibiliCookie ? '已配置（B 站来源使用真实流，可在播放页切换清晰度）' : '未配置（B 站只能使用官方内嵌播放器，清晰度受限）'}。在本机 .env 设置 BILIBILI_COOKIE 后重启服务生效。</p>
+        <p className="form-hint">B 站 Cookie：{cookieStatus.bilibiliCookie
+          ? (cookieStatus.bilibiliLogin === true
+            ? '已配置，登录态有效（可播放 1080P 及以上 DASH 分片流）'
+            : cookieStatus.bilibiliLogin === false
+              ? '已配置，但登录态未生效：清晰度会被限制在 720P。请重新登录 bilibili.com 后复制整段 Cookie（必须包含 SESSDATA），更新 .env 的 BILIBILI_COOKIE 并重启服务'
+              : '已配置（登录态暂时无法检测，稍后刷新本页再看）')
+          : '未配置（B 站只能使用官方内嵌播放器，清晰度受限）'}。在本机 .env 设置 BILIBILI_COOKIE 后重启服务生效。</p>
         <p className="form-hint">微博 Cookie：{cookieStatus.weiboCookie ? '已配置（公开接口失败时自动带上 Cookie 重试）' : '未配置（仅使用微博公开接口，部分视频可能解析失败）'}。在本机 .env 设置 WEIBO_COOKIE 后重启服务生效。</p>
-        <p className="form-hint">夸克 Cookie：{cookieStatus.quarkCookie ? '已配置（夸克分享可在站内读取视频文件并取原画直链）' : '未配置（可以列出分享中的视频文件，但无法取播放地址）'}。登录 pan.quark.cn 后复制整段 Cookie，在本机 .env 设置 QUARK_COOKIE。</p>
+        <p className="form-hint">夸克 Cookie：{cookieStatus.quarkCookie ? '已配置（夸克分享可在站内播放转码流/原画，可切换清晰度）' : '未配置（可以列出分享中的视频文件，但无法取播放地址）'}。登录 pan.quark.cn 后复制整段 Cookie，在本机 .env 设置 QUARK_COOKIE。</p>
         <p className="form-hint">UC Cookie：{cookieStatus.ucCookie ? '已配置（UC 分享可在站内播放）' : '未配置（UC 分享只能列文件，无法取播放地址）'}。登录 drive.uc.cn 后复制整段 Cookie，在本机 .env 设置 UC_COOKIE；修改后需重启服务。</p>
       </section>
 

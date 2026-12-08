@@ -46,8 +46,6 @@ const MAX_PAGE_SIZE = 100;
 // 列目录与播放地址的缓存时间：夸克转码地址有效期通常在 1 小时以上，
 // 加长缓存可以避免每次打开/换集都重新解析（多层目录的解析要几十秒）。
 const CACHE_TTL = 30 * 60 * 1000;
-// 非会员账号的分享直链下载大小限制（保守估计），超过则跳过下载兜底，避免白等后仍报错。
-const DOWNLOAD_SIZE_LIMIT = 300 * 1024 * 1024;
 const LIST_CONCURRENCY = 6;
 const shareCache = new Map();
 
@@ -385,7 +383,7 @@ async function resolvePlaybackEntries(session, file) {
       lastError = error;
     }
   }
-  throw lastError || new Error('网盘没有返回转码播放流');
+  throw lastError || new Error('夸克没有返回这个视频的转码播放流（体积很大的文件可能尚未完成后台转码）');
 }
 
 async function resolveNetdiskStream(session, file, qualityKey) {
@@ -539,19 +537,19 @@ export async function resolveNetdisk(rawUrl, selectedFid, fallbackPasscode = '',
       qualities = played.qualities;
       hls = played.hls;
     } catch (error) {
-      // 转码流失败时的处理：
-      // 大文件对非会员必然拿不到下载直链，跳过兜底直接说明原因，避免白等十几秒后仍打不开。
-      if (Number(selected.size) > DOWNLOAD_SIZE_LIMIT) {
-        playError = '这个文件较大：夸克转码流暂时不可用（可能仍在后台转码），非会员账号也无法直链下载大文件。请稍后重试，或联系管理员更换分享';
-      } else {
-        try {
-          streamUrl = await resolveDownloadUrl(session, selected);
-        } catch (downloadError) {
-          playError = downloadError.message || error.message || '获取播放地址失败';
+      // 转码流失败时退回下载直链：大文件对非会员会被限制（报 size limit），但管理员若是会员账号则能正常取链，
+      // 因此不再按体积提前跳过，失败时把原因讲清楚。
+      try {
+        streamUrl = await resolveDownloadUrl(session, selected);
+      } catch (downloadError) {
+        playError = downloadError.message || error.message || '获取播放地址失败';
+        if (!/size limit|文件过大/i.test(String(downloadError.message || ''))) {
           shareCache.delete(session.key);
-          if (error.code === 31001 || /登录态|Cookie/.test(playError)) {
-            playError += '；请在本机 .env 更新对应 Cookie 后重启服务';
-          }
+        }
+        if (error.code === 31001 || /登录态|Cookie/.test(playError)) {
+          playError += '；请在本机 .env 更新对应 Cookie 后重启服务';
+        } else if (/size limit|文件过大/i.test(String(downloadError.message || ''))) {
+          playError += '（这类超大文件需要夸克会员账号才能直链下载，且暂无转码流；建议换用体积较小的分享源）';
         }
       }
     }

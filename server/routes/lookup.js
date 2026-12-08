@@ -363,9 +363,36 @@ router.get('/bilibili', async (req, res) => {
   res.json({ ...parsed, mode: 'embed', streamError: stream.error });
 });
 
-router.get('/status', (_req, res) => {
+let loginCheckCache = { at: 0, valid: false };
+
+/**
+ * 探测 B 站 Cookie 是否真的生效（登录态）。
+ * 匿名请求 playurl 最高只给 720P（accept_quality 最大 64），登录后才会出现 80/112/120，
+ * 因此用“是否拿到高于 720P 的档位”判断，比 nav 接口更抗风控。
+ */
+async function bilibiliLoginValid() {
+  if (!config.bilibiliCookie) return false;
+  if (Date.now() - loginCheckCache.at < 5 * 60 * 1000) return loginCheckCache.valid;
+  const base = config.bilibiliApiBase.replace(/\/+$/, '');
+  const play = await fetchJson(
+    `${base}/x/player/playurl?bvid=BV1GJ411x7h7&cid=91102397&qn=120&fnval=16&fnver=0&fourk=1&platform=pc&high_quality=1`,
+    { referer: BILIBILI_REFERER, cookie: config.bilibiliCookie },
+  );
+  const qualities = play.ok ? play.data?.data?.accept_quality : null;
+  const valid = Array.isArray(qualities) && qualities.some((value) => Number(value) > 64);
+  loginCheckCache = { at: Date.now(), valid };
+  return valid;
+}
+
+router.get('/status', async (_req, res) => {
+  let bilibiliLogin = null;
+  if (config.bilibiliCookie) {
+    bilibiliLogin = await bilibiliLoginValid().catch(() => null);
+  }
   res.json({
     bilibiliCookie: Boolean(config.bilibiliCookie),
+    // null 表示无法判断（接口被风控）；false 表示 Cookie 未生效，清晰度会被限制在 720P
+    bilibiliLogin,
     weiboCookie: Boolean(config.weiboCookie),
     ...netdiskCookieStatus(),
   });
