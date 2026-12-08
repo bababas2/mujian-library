@@ -149,6 +149,12 @@ export function streamUpstreamContext(target, { fallbackProvider } = {}) {
   if (fallbackProvider === 'bilibili') {
     return { provider: 'bilibili', referer: 'https://www.bilibili.com/', cookie: '' };
   }
+  if (fallbackProvider === 'quark') {
+    return { provider: 'quark', userAgent: NETDISK_UA, referer: 'https://pan.quark.cn/', origin: 'https://pan.quark.cn', cookie: '' };
+  }
+  if (fallbackProvider === 'uc') {
+    return { provider: 'uc', userAgent: NETDISK_UA, referer: 'https://drive.uc.cn/', origin: 'https://drive.uc.cn', cookie: '' };
+  }
   return { provider, referer: '', origin: '', cookie: '' };
 }
 

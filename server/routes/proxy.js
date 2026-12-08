@@ -1,12 +1,12 @@
 import express from 'express';
 import { HttpError } from '../auth.js';
-import { signStreamUrl, getStreamTicket, safeHostOf, streamUpstreamContext, streamUrlAllowed, verifyStreamToken } from '../stream.js';
+import { signStreamUrl, getStreamTicket, safeHostOf, streamProvider, streamUpstreamContext, streamUrlAllowed, verifyStreamToken } from '../stream.js';
 
 const router = express.Router();
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
 const FORWARD_HEADERS = ['content-type', 'content-length', 'content-range', 'accept-ranges'];
-const PLAYLIST_SNIFF = /^#EXTM3U/;
+const PLAYLIST_SNIFF = /^\uFEFF?\s*#EXTM3U/;
 const PLAYLIST_MAX_BYTES = 8 * 1024 * 1024;
 const CHILD_TOKEN_TTL_MS = 25 * 60 * 1000;
 
@@ -73,7 +73,11 @@ router.get('/stream', async (req, res) => {
   const credentialProvider = tokenData.provider || upstreamContext.provider;
   const buildHeaders = (currentTarget) => {
     const context = streamUpstreamContext(currentTarget, { fallbackProvider: tokenData.provider });
-    const sameProvider = context.provider === 'extra' || !credentialProvider || context.provider === credentialProvider;
+    const targetProvider = streamProvider(currentTarget);
+    // 票据里的 Cookie/UA/Origin 只允许发回签发平台自有域名；
+    // 重定向到第三方 CDN 时使用该 CDN 的通用上下文，避免网盘 Cookie 外泄。
+    const sameProvider = targetProvider === credentialProvider
+      || (targetProvider === 'extra' && credentialProvider === 'bilibili');
     const headers = {
       'User-Agent': (sameProvider && ticket?.userAgent) || context.userAgent || BROWSER_UA,
       Accept: '*/*',
@@ -141,7 +145,8 @@ router.get('/stream', async (req, res) => {
     if (first.done) return res.end();
     const contentType = String(upstream.headers.get('content-type') || '');
     const headText = Buffer.from(first.value.slice(0, 100)).toString('utf8');
-    const isPlaylist = /m3u8/i.test(currentTarget) || /mpegurl/i.test(contentType) || PLAYLIST_SNIFF.test(headText);
+    const looksLikePlaylist = PLAYLIST_SNIFF.test(headText);
+    const isPlaylist = /mpegurl/i.test(contentType) || looksLikePlaylist;
     if (isPlaylist) {
       // 播放列表：整段读出后重写子地址，再以文本形式返回。
       const chunks = [Buffer.from(first.value)];
@@ -154,7 +159,7 @@ router.get('/stream', async (req, res) => {
         if (size > PLAYLIST_MAX_BYTES) break;
       }
       const text = Buffer.concat(chunks).toString('utf8');
-      const rewritten = PLAYLIST_SNIFF.test(text) || /m3u8/i.test(currentTarget)
+      const rewritten = PLAYLIST_SNIFF.test(text)
         ? await rewritePlaylistToProxy(text, currentTarget, tokenData)
         : text;
       if (res.writableEnded) return;
