@@ -284,6 +284,8 @@ export default function PlayerPage() {
               durationSeconds: result.durationSeconds,
               videoTitle: result.videoTitle,
               posterUrl: result.posterUrl,
+              embedUrl: result.embedUrl,
+              canonicalUrl: result.canonicalUrl,
             });
             setEmbed(null);
             setEmbedNote('');
@@ -516,13 +518,21 @@ export default function PlayerPage() {
                 onTimeUpdate={onTimeUpdate}
                 onPause={() => { rememberPosition(); saveProgress(true); }}
                 onEnded={markWatched}
-                onError={() => setPlayerError(stream
-                  ? (source.platform === 'bilibili'
-                    ? 'B 站视频流加载失败：可能是 Cookie 已失效、地址过期或网络受限。可稍后重试，或改用原平台观看。'
-                    : isNetdiskSource
+                onError={() => {
+                  // B 站真实流失败时自动退回内嵌播放器，而不是让用户停在报错画面。
+                  if (stream?.embedUrl && source?.platform === 'bilibili') {
+                    setStream(null);
+                    setEmbed({ kind: 'bilibili', src: stream.embedUrl, canonicalUrl: stream.canonicalUrl });
+                    setMode('embed');
+                    setEmbedNote('真实视频流加载失败，已自动切换为内嵌播放（清晰度与倍速受限）。');
+                    return;
+                  }
+                  setPlayerError(stream
+                    ? (isNetdiskSource
                       ? '网盘视频加载失败：可能是 Cookie 失效、直链过期或该编码不被浏览器支持。可重新选择文件/稍后重试，或下载后用本地播放器观看。'
                       : '微博视频流加载失败：可能是地址过期、源被删除或网络受限。可稍后重试，或改用其他来源/原平台观看。')
-                  : '无法加载这个直链。可能是地址失效、跨域限制、需要登录，或视频编码不受浏览器支持。请尝试其他来源或在外部播放器中打开。')}
+                    : '无法加载这个直链。可能是地址失效、跨域限制、需要登录，或视频编码不受浏览器支持。请尝试其他来源或在外部播放器中打开。');
+                }}
               >
                 {subtitle && <track key={subtitle.id} kind="subtitles" src={`/api/subtitles/${subtitle.id}/vtt`} srcLang={subtitle.language} label={`${subtitle.groupName || '字幕'} ${subtitle.variant === 'traditional' ? '繁体' : ''}`} default />}
                 你的浏览器不支持 HTML5 视频播放。

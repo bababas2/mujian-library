@@ -1,7 +1,7 @@
 import express from 'express';
 import { HttpError, optionalUrl } from '../auth.js';
 import { config } from '../config.js';
-import { signStreamUrl } from '../stream.js';
+import { signStreamUrl, safeHostOf } from '../stream.js';
 import { netdiskCookieStatus, resolveNetdisk } from './netdisk.js';
 
 const router = express.Router();
@@ -91,22 +91,60 @@ function writeStreamCache(key, payload) {
   streamCache.set(key, { at: Date.now(), payload });
 }
 
-async function resolveBilibiliStream(parsed, qnKey) {
+/**
+ * Range 探测直链是否可用（手动跟随重定向）。
+ * B 站 playurl 会返回主节点 + 备用节点，不同地区/网络能连上的节点不同，
+ * 解析阶段就挑一个确认可用的，避免浏览器端播放器报流加载失败。
+ */
+async function probeStreamUrl(url, { referer, cookie }) {
+  let current = String(url);
+  for (let hop = 0; hop <= 4; hop += 1) {
+    let response;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      try {
+        response = await fetch(current, {
+          headers: {
+            'User-Agent': BROWSER_UA,
+            Accept: '*/*',
+            Range: 'bytes=0-1023',
+            ...(referer ? { Referer: referer } : {}),
+            ...(cookie ? { Cookie: cookie } : {}),
+          },
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      return { ok: false, status: 0, host: safeHostOf(current) };
+    }
+    if (REDIRECT_STATUSES.has(response.status)) {
+      const location = response.headers.get('location');
+      response.body?.cancel?.();
+      if (!location) return { ok: false, status: response.status, host: safeHostOf(current) };
+      try {
+        current = new URL(location, current).toString();
+      } catch {
+        return { ok: false, status: response.status, host: safeHostOf(current) };
+      }
+      continue;
+    }
+    response.body?.cancel?.();
+    return { ok: response.status === 200 || response.status === 206, status: response.status, host: safeHostOf(current) };
+  }
+  return { ok: false, status: 0, host: safeHostOf(current) };
+}
+
+async function buildBilibiliStream(parsed, cid, requested, platform, meta) {
   const base = config.bilibiliApiBase.replace(/\/+$/, '');
   const query = parsed.bvid ? `bvid=${parsed.bvid}` : `aid=${parsed.aid}`;
   const cookie = config.bilibiliCookie;
-  const view = await fetchJson(`${base}/x/web-interface/view?${query}`, { referer: BILIBILI_REFERER, cookie });
-  const pages = view.ok ? view.data?.data?.pages : null;
-  if (!Array.isArray(pages) || pages.length === 0) {
-    return { error: view.data?.message || '无法读取 B 站视频信息' };
-  }
-  const page = pages[Math.min(parsed.page, pages.length) - 1];
-  const cid = page?.cid;
-  if (!cid) return { error: '无法读取这个分 P 的信息' };
-  const requested = /^\d+$/.test(String(qnKey || '')) ? String(qnKey) : '80';
+  // platform=pc 在登录 Cookie 下可拿到 1080P 的 MP4；html5 最高只有 720P，作为兜底链路。
   const play = await fetchJson(
-    // platform=html5 会被 B 站限制在 720P；改用 pc 端接口，登录 Cookie 下可获得 1080P 的 MP4 直链。
-    `${base}/x/player/playurl?${query}&cid=${cid}&qn=${requested}&fnval=1&fnver=0&fourk=1&platform=pc&high_quality=1`,
+    `${base}/x/player/playurl?${query}&cid=${cid}&qn=${requested}&fnval=1&fnver=0&fourk=1&platform=${platform}&high_quality=1`,
     { referer: BILIBILI_REFERER, cookie },
   );
   const data = play.ok ? play.data?.data : null;
@@ -114,20 +152,76 @@ async function resolveBilibiliStream(parsed, qnKey) {
   if (!durl?.url) {
     return { error: play.data?.message || 'B 站没有返回可播放地址（Cookie 可能已失效）' };
   }
+  const candidates = [durl.url, ...(Array.isArray(durl.backup_url) ? durl.backup_url : [])]
+    .map((item) => String(item).trim())
+    .filter(Boolean)
+    .slice(0, 3);
+  let lastProbe = null;
+  let chosen = null;
+  for (const candidate of candidates) {
+    const probe = await probeStreamUrl(candidate, { referer: BILIBILI_REFERER, cookie });
+    if (probe.ok) {
+      chosen = candidate;
+      break;
+    }
+    lastProbe = probe;
+  }
+  if (!chosen) {
+    const node = lastProbe?.host ? `节点 ${lastProbe.host}` : '全部节点';
+    return { error: `B 站视频${node}不可用（${lastProbe?.status || '网络错误'}），可稍后重试` };
+  }
   const descriptions = Array.isArray(data.accept_description) ? data.accept_description : [];
   const qualities = (Array.isArray(data.accept_quality) ? data.accept_quality : [])
     .map((value, index) => ({ key: String(value), label: String(descriptions[index] || `${value}P`) }))
     .filter((item) => /^\d+$/.test(item.key) && Number(item.key) > 0);
   const timelength = Number(data.timelength);
-  const durationSeconds = timelength > 0 ? timelength / 1000 : Number(page.duration) || 0;
+  const durationSeconds = timelength > 0 ? timelength / 1000 : Number(meta?.duration) || 0;
   return {
-    streamUrl: `/api/proxy/stream?token=${encodeURIComponent(signStreamUrl(durl.url))}`,
+    // provider 标记让代理对第三方边缘 CDN 域名也补上 B 站 Referer（无 Referer 会 403）。
+    streamUrl: `/api/proxy/stream?token=${encodeURIComponent(signStreamUrl(chosen, { provider: 'bilibili' }))}`,
     currentKey: String(data.quality || requested),
     qualities,
     durationSeconds: durationSeconds > 0 ? durationSeconds : null,
-    videoTitle: String(view.data?.data?.title || '').trim(),
-    posterUrl: String(view.data?.data?.pic || '').trim(),
+    videoTitle: meta?.title || '',
+    posterUrl: meta?.pic || '',
   };
+}
+
+async function resolveBilibiliStream(parsed, qnKey) {
+  const base = config.bilibiliApiBase.replace(/\/+$/, '');
+  const query = parsed.bvid ? `bvid=${parsed.bvid}` : `aid=${parsed.aid}`;
+  const cookie = config.bilibiliCookie;
+  let meta = null;
+  let cid = null;
+  const view = await fetchJson(`${base}/x/web-interface/view?${query}`, { referer: BILIBILI_REFERER, cookie });
+  const pages = view.ok ? view.data?.data?.pages : null;
+  if (Array.isArray(pages) && pages.length > 0) {
+    const page = pages[Math.min(parsed.page, pages.length) - 1];
+    cid = page?.cid;
+    meta = {
+      title: String(view.data?.data?.title || '').trim(),
+      pic: String(view.data?.data?.pic || '').trim(),
+      duration: Number(page?.duration) || 0,
+    };
+  } else {
+    // view 接口可能被风控拦截：改用轻量的分 P 列表接口兜底。
+    const pagelist = await fetchJson(`${base}/x/player/pagelist?${query}`, { referer: BILIBILI_REFERER, cookie });
+    const list = pagelist.ok ? pagelist.data?.data : null;
+    if (Array.isArray(list) && list.length > 0) {
+      const page = list[Math.min(parsed.page, list.length) - 1];
+      cid = page?.cid;
+      meta = { title: '', pic: '', duration: Number(page?.duration) || 0 };
+    }
+  }
+  if (!cid) {
+    return { error: view.ok ? '无法读取这个分 P 的信息' : '无法读取 B 站视频信息（接口被风控或 Cookie 失效）' };
+  }
+  const requested = /^\d+$/.test(String(qnKey || '')) ? String(qnKey) : '80';
+  const attempt = await buildBilibiliStream(parsed, cid, requested, 'pc', meta);
+  if (attempt.streamUrl) return attempt;
+  // PC 接口/节点全部不可用时退回 html5 链路（就是你之前能播的最高 720P 那条），保证至少能看。
+  const fallback = await buildBilibiliStream(parsed, cid, requested, 'html5', meta);
+  return fallback.streamUrl ? fallback : attempt;
 }
 
 router.get('/bilibili', async (req, res) => {

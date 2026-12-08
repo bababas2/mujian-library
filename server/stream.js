@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { config } from './config.js';
 
 // B 站视频 CDN 除主域外还有 bilivdio.com 拼写变体域与 Akamai 海外镜像节点，缺一个都会让代理 403。
@@ -49,6 +50,15 @@ export function extraStreamHostAllowed(host) {
   return matchesExtraHost(String(host || '').toLowerCase());
 }
 
+/** 从 URL 字符串安全取主机名，失败返回空串。 */
+export function safeHostOf(value) {
+  try {
+    return new URL(value).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
 function matchesSuffix(host, suffixes) {
   return suffixes.some((suffix) => host.endsWith(suffix));
 }
@@ -67,34 +77,57 @@ export function streamProvider(target) {
   return 'extra';
 }
 
-/** 只允许代理白名单域名的流地址，避免被当作任意请求跳板。 */
-export function streamUrlAllowed(target) {
+/** 只允许代理白名单域名的流地址，避免被当作任意请求跳板。
+ * B 站从 2026 年起大量使用第三方边缘 CDN 域名（如 *.edge.*.cn:4483），后缀无法穷举，
+ * 因此 provider 为 bilibili 时改为放行“公网地址 + 常规解析”的任意域名，
+ * 靠 HMAC 签名保证 URL 只能来自服务端从 B 站 API 取到的直链。
+ */
+export async function streamUrlAllowed(target, { provider } = {}) {
+  let parsed;
   try {
-    const parsed = new URL(target);
-    const host = parsed.hostname.toLowerCase();
-    if (!host) return false;
-    if (parsed.username || parsed.password) return false;
-    if (parsed.protocol === 'https:') {
-      return matchesSuffix(host, DEFAULT_STREAM_SUFFIXES)
-        || matchesSuffix(host, WEIBO_STREAM_SUFFIXES)
-        || matchesSuffix(host, QUARK_STREAM_SUFFIXES)
-        || matchesSuffix(host, UC_STREAM_SUFFIXES)
-        || matchesExtraHost(host);
-    }
-    if (parsed.protocol === 'http:') {
-      // B 站与微博的直链都可能返回 http，网盘允许配置额外域名时同样放行。
-      return matchesSuffix(host, DEFAULT_STREAM_SUFFIXES)
-        || matchesSuffix(host, WEIBO_STREAM_SUFFIXES)
-        || matchesExtraHost(host);
-    }
+    parsed = new URL(target);
+  } catch {
     return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host || parsed.username || parsed.password) return false;
+  const isHttp = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  if (!isHttp) return false;
+  if (provider === 'bilibili') {
+    if (parsed.protocol === 'http:' && !matchesSuffix(host, DEFAULT_STREAM_SUFFIXES)) return false;
+    return isPublicHost(host);
+  }
+  if (parsed.protocol === 'https:') {
+    return matchesSuffix(host, DEFAULT_STREAM_SUFFIXES)
+      || matchesSuffix(host, WEIBO_STREAM_SUFFIXES)
+      || matchesSuffix(host, QUARK_STREAM_SUFFIXES)
+      || matchesSuffix(host, UC_STREAM_SUFFIXES)
+      || matchesExtraHost(host);
+  }
+  // http: 只放行微博（CDN 常返回 http）与 B 站后缀，以及额外配置的域名。
+  return matchesSuffix(host, WEIBO_STREAM_SUFFIXES)
+    || matchesSuffix(host, DEFAULT_STREAM_SUFFIXES)
+    || matchesExtraHost(host);
+}
+
+const PRIVATE_IP_PATTERN = /^(0\.|10\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|:[fF]{4}:|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/i;
+
+/** 域名必须解析出至少一个地址，且全部为公网地址，防止签名后的代理被用作内网跳板。 */
+async function isPublicHost(host) {
+  try {
+    const results = await dnsLookup(host, { all: true, verbatim: true });
+    if (results.length === 0) return false;
+    return results.every((item) => !PRIVATE_IP_PATTERN.test(item.address));
   } catch {
     return false;
   }
 }
 
-/** 按目标域名决定上游需要的 UA、Referer、Origin 与 Cookie。 */
-export function streamUpstreamContext(target) {
+/** 按目标域名决定上游需要的 UA、Referer、Origin 与 Cookie。
+ * B 站第三方边缘节点没有 Referer 会被 403，因此带 fallbackProvider 兜底补上 B 站 Referer；
+ * Cookie 不发给第三方域名，避免 SESSDATA 外泄，仅在命中 B 站自有后缀时携带。
+ */
+export function streamUpstreamContext(target, { fallbackProvider } = {}) {
   const provider = streamProvider(target);
   if (provider === 'quark') {
     return { userAgent: NETDISK_UA, referer: 'https://pan.quark.cn/', origin: 'https://pan.quark.cn', cookie: config.quarkCookie };
@@ -107,6 +140,9 @@ export function streamUpstreamContext(target) {
   }
   if (provider === 'bilibili') {
     return { provider, referer: 'https://www.bilibili.com/', cookie: config.bilibiliCookie };
+  }
+  if (fallbackProvider === 'bilibili') {
+    return { provider: 'bilibili', referer: 'https://www.bilibili.com/', cookie: '' };
   }
   return { provider, referer: '', origin: '', cookie: '' };
 }

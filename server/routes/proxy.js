@@ -1,6 +1,6 @@
 import express from 'express';
 import { HttpError } from '../auth.js';
-import { signStreamUrl, getStreamTicket, streamUpstreamContext, streamUrlAllowed, verifyStreamToken } from '../stream.js';
+import { signStreamUrl, getStreamTicket, safeHostOf, streamUpstreamContext, streamUrlAllowed, verifyStreamToken } from '../stream.js';
 
 const router = express.Router();
 
@@ -16,7 +16,7 @@ const CHILD_TOKEN_TTL_MS = 25 * 60 * 1000;
  * 因此必须让所有子请求都经过 /api/proxy/stream，由服务端补齐请求头。
  */
 function rewritePlaylistToProxy(text, baseUrl, tokenData) {
-  const signChild = (raw) => {
+  const signChild = async (raw) => {
     const value = String(raw || '').trim();
     if (!value || value.startsWith('#')) return value;
     let child;
@@ -26,7 +26,7 @@ function rewritePlaylistToProxy(text, baseUrl, tokenData) {
       return value;
     }
     const target = child.toString();
-    if (!streamUrlAllowed(target)) throw new HttpError(403, '视频分片地址指向了不允许代理的域名');
+    if (!(await streamUrlAllowed(target, { provider: tokenData.provider }))) throw new HttpError(403, '视频分片地址指向了不允许代理的域名');
     const token = signStreamUrl(target, {
       ttlMs: CHILD_TOKEN_TTL_MS,
       ...(tokenData.provider ? { provider: tokenData.provider } : {}),
@@ -34,15 +34,15 @@ function rewritePlaylistToProxy(text, baseUrl, tokenData) {
     });
     return `/api/proxy/stream?token=${encodeURIComponent(token)}`;
   };
-  return text.split(/\r?\n/).map((line) => {
+  return Promise.all(text.split(/\r?\n/).map(async (line) => {
     const trimmed = line.trim();
     if (!trimmed) return line;
     if (trimmed.startsWith('#')) {
       // #EXT-X-KEY / #EXT-X-MAP 的 URI 属性同样需要代理（密钥请求也带凭据）。
-      return line.replace(/URI="([^"]+)"/g, (_match, uri) => `URI="${signChild(uri)}"`);
+      return line.replace(/URI="([^"]+)"/g, (_match, uri) => signChild(uri));
     }
     return signChild(trimmed);
-  }).join('\n');
+  })).then((lines) => lines.join('\n'));
 }
 
 /**
@@ -54,15 +54,18 @@ router.get('/stream', async (req, res) => {
   const tokenData = verifyStreamToken(req.query.token);
   if (!tokenData) throw new HttpError(403, '播放地址已过期，请重新打开播放页');
   const target = tokenData.url;
-  if (!streamUrlAllowed(target)) throw new HttpError(403, '不允许代理该地址');
+  if (!(await streamUrlAllowed(target, { provider: tokenData.provider }))) {
+    console.error(`[proxy] 拒绝代理：${safeHostOf(target) || target.slice(0, 60)}`);
+    throw new HttpError(403, '不允许代理该地址');
+  }
 
-  const upstreamContext = streamUpstreamContext(target);
+  const upstreamContext = streamUpstreamContext(target, { fallbackProvider: tokenData.provider });
   const ticket = getStreamTicket(tokenData.tid);
   if (tokenData.tid && !ticket) throw new HttpError(403, '播放凭据已过期，请重新打开播放页');
   // 凭据只允许发回给签发它的平台；重定向到其他平台时剥离 Cookie/Origin。
   const credentialProvider = tokenData.provider || upstreamContext.provider;
   const buildHeaders = (currentTarget) => {
-    const context = streamUpstreamContext(currentTarget);
+    const context = streamUpstreamContext(currentTarget, { fallbackProvider: tokenData.provider });
     const sameProvider = context.provider === 'extra' || !credentialProvider || context.provider === credentialProvider;
     const headers = {
       'User-Agent': (sameProvider && ticket?.userAgent) || context.userAgent || BROWSER_UA,
@@ -102,17 +105,22 @@ router.get('/stream', async (req, res) => {
         upstream.body?.cancel?.();
         if (!location || hop === 4) throw new Error('redirect');
         currentTarget = new URL(location, currentTarget).toString();
-        if (!streamUrlAllowed(currentTarget)) throw new HttpError(403, '视频源跳转到了不允许的域名');
+        if (!(await streamUrlAllowed(currentTarget, { provider: tokenData.provider }))) {
+          console.error(`[proxy] 重定向到不允许的域名：${safeHostOf(currentTarget)}`);
+          throw new HttpError(403, '视频源跳转到了不允许的域名');
+        }
         continue;
       }
       break;
     }
   } catch (error) {
     if (error instanceof HttpError) throw error;
+    console.error(`[proxy] 连接上游失败：${safeHostOf(currentTarget) || currentTarget.slice(0, 60)}（${String(error).slice(0, 80)}）`);
     throw new HttpError(502, '视频源连接失败');
   }
   if (!upstream.ok && upstream.status !== 206) {
     upstream.body?.cancel?.();
+    console.error(`[proxy] 上游返回 ${upstream.status}：${safeHostOf(currentTarget) || ''}`);
     throw new HttpError(502, `视频源返回 ${upstream.status}`);
   }
 
@@ -140,7 +148,7 @@ router.get('/stream', async (req, res) => {
       }
       const text = Buffer.concat(chunks).toString('utf8');
       const rewritten = PLAYLIST_SNIFF.test(text) || /m3u8/i.test(currentTarget)
-        ? rewritePlaylistToProxy(text, currentTarget, tokenData)
+        ? await rewritePlaylistToProxy(text, currentTarget, tokenData)
         : text;
       if (res.writableEnded) return;
       res.status(200);
