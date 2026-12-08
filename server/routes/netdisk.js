@@ -1,6 +1,6 @@
 import { config } from '../config.js';
 import { HttpError, optionalUrl } from '../auth.js';
-import { extraStreamHostAllowed, signStreamUrl } from '../stream.js';
+import { extraStreamHostAllowed, signStreamUrl, streamUrlAllowed } from '../stream.js';
 
 /**
  * 夸克 / UC 分享解析：
@@ -366,6 +366,8 @@ async function resolvePlaybackEntries(session, file) {
         const width = Number(item?.video_info?.width) || 0;
         const height = Number(item?.video_info?.height) || 0;
         const resolution = String(item?.resolution || '').toLowerCase();
+        const supports = String(item?.support || item?.supports || item?.format || '').toLowerCase();
+        const mediaType = String(item?.video_info?.format || item?.video_info?.media_type || '').toLowerCase();
         entries.push({
           key: raw ? 'original' : (resolution || (height ? `h${height}` : `w${width}`)),
           label: raw
@@ -374,8 +376,8 @@ async function resolvePlaybackEntries(session, file) {
           url,
           width,
           raw,
-          // 不是渐进式 mp4 一律按 HLS 处理；代理会按实际内容自动回退为直传。
-          hls: !/\.(mp4|m4v|mov|webm)(\?|$)/i.test(url),
+          // 先保留接口线索；最终是否 HLS 由服务端探测响应内容决定（见 resolveNetdiskStream）。
+          hls: /m3u8|hls/.test(supports) || /m3u8|hls/.test(mediaType) || /\.m3u8(\?|$)/i.test(url),
         });
       }
       console.log(`[netdisk] ${session.provider} file/v2/play fid=${file.fid} size=${file.size} 返回 ${list.length} 路流，可用 ${entries.length} 路：${entries.map((e) => `${e.label}${e.raw ? '(raw)' : ''}`).join(', ') || '无'}`);
@@ -411,6 +413,52 @@ async function resolveNetdiskStream(session, file, qualityKey) {
   }
   if (!chosen) throw new Error('网盘没有返回可播放的视频流');
 
+  // 探测真实媒体形态。夸克转码 URL 常没有 .m3u8 后缀，仅凭 URL 猜测会把
+  // fMP4 直链误交给 hls.js（黑屏），或把 HLS 清单交给 <video>（无法播放）。
+  let hls = chosen.hls === true;
+  try {
+    let probeUrl = chosen.url;
+    for (let hop = 0; hop < 4; hop += 1) {
+      if (!(await streamUrlAllowed(probeUrl, { provider: session.provider }))) {
+        throw new Error('播放地址域名不在代理允许范围内');
+      }
+      const response = await fetch(probeUrl, {
+        headers: {
+          'User-Agent': NETDISK_UA,
+          Referer: profile.referer,
+          Origin: profile.origin,
+          Cookie: credential.cookie,
+          Range: 'bytes=0-4095',
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10000),
+      });
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const location = response.headers.get('location');
+        response.body?.cancel?.();
+        if (!location) break;
+        probeUrl = new URL(location, probeUrl).toString();
+        continue;
+      }
+      const contentType = String(response.headers.get('content-type') || '');
+      // 只读首个数据块并立即取消：即使上游忽略 Range 返回完整 40GB 文件，
+      // 也绝不能 arrayBuffer() 把整个响应读进内存。
+      const reader = response.body?.getReader();
+      let head = new Uint8Array(0);
+      if (reader) {
+        const first = await reader.read();
+        if (first.value) head = first.value.slice(0, 256);
+        await reader.cancel().catch(() => {});
+      }
+      const text = Buffer.from(head).toString('utf8').trimStart();
+      hls = /mpegurl/i.test(contentType) || /^#EXTM3U/.test(text) || /\.m3u8(\?|$)/i.test(probeUrl);
+      console.log(`[netdisk] 播放探测 fid=${file.fid} ${chosen.label} status=${response.status} type=${contentType || '-'} => ${hls ? 'HLS' : '渐进式/fMP4'}`);
+      break;
+    }
+  } catch (error) {
+    console.warn(`[netdisk] 播放类型探测失败，沿用接口线索（hls=${hls}）：${error?.message || error}`);
+  }
+
   const token = signStreamUrl(chosen.url, {
     ttlMs: 25 * 60 * 1000,
     provider: session.provider,
@@ -420,7 +468,7 @@ async function resolveNetdiskStream(session, file, qualityKey) {
     streamUrl: `/api/proxy/stream?token=${encodeURIComponent(token)}`,
     currentKey: chosen.key,
     qualities: entries.map((item) => ({ key: item.key, label: item.label })),
-    hls: chosen.hls,
+    hls,
   };
   rememberPlay(cacheKey, value);
   return value;

@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 
-const HIGH_WATER_SECONDS = 90;
+const HIGH_WATER_SECONDS = 30;
 const INDEX_CHUNK_BYTES = 262144;
 
 /**
@@ -42,12 +42,20 @@ function parseSidx(buffer, offset) {
 }
 
 function readBox(buffer, offset) {
-  const size = (buffer[offset] << 24 | buffer[offset + 1] << 16 | buffer[offset + 2] << 8 | buffer[offset + 3]) >>> 0;
+  const view = new DataView(buffer.buffer, buffer.byteOffset + offset, Math.max(0, buffer.byteLength - offset));
+  let size = view.getUint32(0);
   const type = String.fromCharCode(buffer[offset + 4], buffer[offset + 5], buffer[offset + 6], buffer[offset + 7]);
-  return { size, type };
+  let header = 8;
+  if (size === 1 && buffer.length >= offset + 16) {
+    size = Number(view.getBigUint64(8));
+    header = 16;
+  } else if (size === 0) {
+    size = buffer.length - offset;
+  }
+  return { size, type, header };
 }
 
-/** 从文件头逐块拉取，遍历 box 定位 init 段与 sidx 索引。 */
+/** 从文件头逐块拉取，遍历 box 定位 moov 初始化段与 sidx 索引。 */
 async function loadIndex(url, signal) {
   let buffer = new Uint8Array(0);
   let total = null;
@@ -67,22 +75,34 @@ async function loadIndex(url, signal) {
 
     let offset = 0;
     let sidx = null;
+    let firstMoof = -1;
     let needMore = false;
     while (offset + 8 <= buffer.length) {
-      const { size, type } = readBox(buffer, offset);
-      if (size < 8) throw new Error('分片索引结构异常');
-      if (offset + size > buffer.length) { needMore = true; break; }
-      if (type === 'sidx') sidx = parseSidx(buffer, offset);
-      if (type === 'moof') break; // 已进入分片区，说明没有 sidx
-      offset += size;
+      const box = readBox(buffer, offset);
+      if (box.size < box.header) throw new Error('分片索引结构异常');
+      if (box.type === 'moof') {
+        firstMoof = offset;
+        break;
+      }
+      if (offset + box.size > buffer.length) { needMore = true; break; }
+      if (box.type === 'sidx') sidx = parseSidx(buffer, offset);
+      offset += box.size;
     }
-    if (sidx) {
+    if (sidx && firstMoof >= 0) {
       return {
-        init: buffer.slice(0, sidx.sidxEnd),
+        // 初始化解码器只需要 moov（以及前面的 ftyp 等），不能把 sidx/ssix 当媒体段追加。
+        init: buffer.slice(0, firstMoof),
         ...sidx,
       };
     }
+    if (sidx && !needMore && firstMoof < 0) {
+      // 有些文件的 sidx 后没有额外 box，firstMoof 会在下一块开头；继续读取即可。
+      needMore = true;
+    }
     if (needMore && (!total || buffer.length < total)) continue;
+    if (sidx) {
+      return { init: buffer.slice(0, sidx.sidxEnd), ...sidx };
+    }
     throw new Error('未找到分片索引（sidx）');
   }
 }
@@ -96,10 +116,24 @@ function fetchRange(url, start, end, signal) {
     });
 }
 
+function waitForUpdateEnd(sourceBuffer) {
+  if (!sourceBuffer.updating) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      sourceBuffer.removeEventListener('updateend', done);
+      resolve();
+    };
+    sourceBuffer.addEventListener('updateend', done);
+  });
+}
+
 /**
  * B 站 DASH 播放引擎：
- * 音视频各一个 SourceBuffer，按 sidx 索引顺序拉取分片、双缓冲合流；
- * 拖动进度时从目标时间对应的分片重新缓冲，缓冲水位超过 90 秒暂停拉取。
+ * 音视频各一个 SourceBuffer，按 sidx 索引顺序拉取分片、双缓冲合流。
+ *
+ * 关键实现约束：网络下载不能排在 SourceBuffer 的 append 队列里，否则
+ * “pump 等待自己 enqueue 的 append、append 又排在 pump 后面”会形成死锁。
+ * 这里每个轨道只有 append/abort 串行，下载循环独立运行。
  */
 function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs, onFatal }) {
   const mediaSource = new MediaSource();
@@ -107,6 +141,13 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
   const controller = new AbortController();
   const tracks = {};
   let started = false;
+  let fatalSent = false;
+
+  function fatal(message) {
+    if (fatalSent || controller.signal.aborted) return;
+    fatalSent = true;
+    onFatal?.(message);
+  }
 
   function bufferedEnd(sourceBuffer) {
     const ranges = sourceBuffer.buffered;
@@ -114,61 +155,87 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
   }
 
   function createTrack(sourceBuffer, url, index) {
-    let cursor = index.sidxEnd + index.firstOffset;
+    // firstOffset 是 sidx 结束后到第一个被索引分片之间的字节数（通常为 0）。
+    let cursor = index.sidxEnd + Math.max(0, Number(index.firstOffset) || 0);
     const segments = index.refs.map((ref) => {
       const segment = { start: cursor, end: cursor + ref.size - 1, duration: ref.duration };
       cursor += ref.size;
       return segment;
     });
-    return { sourceBuffer, url, segments, timescale: index.timescale, index: 0, init: index.init, queue: Promise.resolve() };
+    return {
+      sourceBuffer, url, segments, timescale: index.timescale,
+      index: 0, init: index.init, queue: Promise.resolve(), pumping: false, needsPump: false,
+    };
+  }
+
+  function serialize(track, operation) {
+    const run = track.queue.then(operation, operation);
+    // 队列本身始终 resolve，避免一次失败阻断后续 abort/清理。
+    track.queue = run.catch(() => {});
+    return run;
   }
 
   function append(track, bytes) {
-    track.queue = track.queue.then(() => new Promise((resolve, reject) => {
+    return serialize(track, () => new Promise((resolve, reject) => {
       const sb = track.sourceBuffer;
       const onUpdate = () => {
-        sb.removeEventListener('updateend', onUpdate);
-        sb.removeEventListener('error', onError);
+        cleanup();
         resolve();
       };
       const onError = () => {
+        cleanup();
+        reject(new Error('SourceBuffer 追加失败（编码可能不受支持）'));
+      };
+      const cleanup = () => {
         sb.removeEventListener('updateend', onUpdate);
         sb.removeEventListener('error', onError);
-        reject(new Error('缓冲失败'));
       };
       sb.addEventListener('updateend', onUpdate);
       sb.addEventListener('error', onError);
       try {
         sb.appendBuffer(bytes);
-      } catch {
-        onError();
+      } catch (error) {
+        cleanup();
+        reject(error);
       }
     }));
-    return track.queue;
   }
 
-  function pump(track) {
-    track.queue = track.queue.then(async () => {
-      while (track.index < track.segments.length) {
-        if (bufferedEnd(track.sourceBuffer) - video.currentTime > HIGH_WATER_SECONDS && !video.seeking) break;
-        const segment = track.segments[track.index];
-        const bytes = await fetchRange(track.url, segment.start, segment.end, controller.signal);
-        await append(track, bytes);
-        track.index += 1;
-      }
-    }).catch((error) => {
-      if (!controller.signal.aborted) onFatal(`分片缓冲中断：${error.message}`);
+  function pumpTrack(track) {
+    if (!track) return;
+    if (track.pumping) {
+      track.needsPump = true;
+      return;
+    }
+    track.pumping = true;
+    (async () => {
+      do {
+        track.needsPump = false;
+        while (!controller.signal.aborted && track.index < track.segments.length) {
+          if (video.seeking) break;
+          if (bufferedEnd(track.sourceBuffer) - video.currentTime > HIGH_WATER_SECONDS) break;
+          const segment = track.segments[track.index];
+          track.index += 1;
+          const bytes = await fetchRange(track.url, segment.start, segment.end, controller.signal);
+          if (controller.signal.aborted) return;
+          await append(track, bytes);
+        }
+      } while (track.needsPump && !controller.signal.aborted);
+    })().catch((error) => {
+      if (error?.name !== 'AbortError') fatal(`分片缓冲中断：${error.message}`);
+    }).finally(() => {
+      track.pumping = false;
+      if (track.needsPump && !controller.signal.aborted) pumpTrack(track);
     });
   }
 
   function pumpAll() {
-    for (const track of [tracks.v, tracks.a]) {
-      if (track) pump(track);
-    }
+    pumpTrack(tracks.v);
+    pumpTrack(tracks.a);
   }
 
   function seekIndex(track, time) {
-    const target = time * track.timescale;
+    const target = Math.max(0, time) * track.timescale;
     let acc = 0;
     for (let i = 0; i < track.segments.length; i += 1) {
       acc += track.segments[i].duration;
@@ -177,25 +244,36 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
     return Math.max(0, track.segments.length - 1);
   }
 
-  const onSeeking = () => {
+  function onSeeking() {
     for (const track of [tracks.v, tracks.a]) {
       if (!track) continue;
-      track.queue = track.queue.then(async () => {
+      track.index = seekIndex(track, video.currentTime);
+      serialize(track, async () => {
+        await waitForUpdateEnd(track.sourceBuffer);
         try { track.sourceBuffer.abort(); } catch { /* 忽略非追加状态的 abort */ }
-        track.index = seekIndex(track, video.currentTime);
       }).catch(() => {});
-      pump(track);
     }
-  };
+  }
+  const onSeeked = () => pumpAll();
   const onTimeUpdate = () => pumpAll();
+  const onWaiting = () => pumpAll();
+  const onPlaying = () => pumpAll();
 
   mediaSource.addEventListener('sourceopen', () => {
     if (started) return;
     started = true;
     (async () => {
       try {
-        const sbV = mediaSource.addSourceBuffer(`video/mp4; codecs="${videoCodecs}"`);
-        const sbA = mediaSource.addSourceBuffer(`audio/mp4; codecs="${audioCodecs}"`);
+        const videoType = `video/mp4; codecs="${videoCodecs}"`;
+        const audioType = `audio/mp4; codecs="${audioCodecs}"`;
+        if (videoCodecs && !MediaSource.isTypeSupported(videoType)) {
+          throw new Error(`浏览器不支持视频编码 ${videoCodecs}`);
+        }
+        if (audioCodecs && !MediaSource.isTypeSupported(audioType)) {
+          throw new Error(`浏览器不支持音频编码 ${audioCodecs}`);
+        }
+        const sbV = mediaSource.addSourceBuffer(videoType);
+        const sbA = mediaSource.addSourceBuffer(audioType);
         const [vIndex, aIndex] = await Promise.all([
           loadIndex(videoUrl, controller.signal),
           loadIndex(audioUrl, controller.signal),
@@ -209,16 +287,14 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
         await append(tracks.v, tracks.v.init);
         await append(tracks.a, tracks.a.init);
         pumpAll();
-        // 看门狗：初始化成功但 15 秒后仍没有任何可播放数据（典型场景：4K 档只有
-        // HEVC 编码而浏览器无法解码、或分片请求挂死），触发 fatal 让播放页自动回退，
-        // 而不是停在黑屏画面。
+        // 看门狗：初始化成功但 15 秒后仍没有可播放数据时触发回退，避免无声黑屏。
         setTimeout(() => {
           if (!controller.signal.aborted && video.readyState < 2 && !video.error) {
-            onFatal('DASH 分片长时间未缓冲到可播放数据（该档位编码可能不受支持），正在尝试其他方式');
+            fatal('DASH 分片长时间未缓冲到可播放数据');
           }
         }, 15000);
       } catch (error) {
-        if (!controller.signal.aborted) onFatal(`DASH 初始化失败：${error.message}`);
+        if (error?.name !== 'AbortError') fatal(`DASH 初始化失败：${error.message}`);
       }
     })();
   }, { once: true });
@@ -227,11 +303,17 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
     attach() {
       video.src = objectUrl;
       video.addEventListener('seeking', onSeeking);
+      video.addEventListener('seeked', onSeeked);
       video.addEventListener('timeupdate', onTimeUpdate);
+      video.addEventListener('waiting', onWaiting);
+      video.addEventListener('playing', onPlaying);
     },
     detach() {
       video.removeEventListener('seeking', onSeeking);
+      video.removeEventListener('seeked', onSeeked);
       video.removeEventListener('timeupdate', onTimeUpdate);
+      video.removeEventListener('waiting', onWaiting);
+      video.removeEventListener('playing', onPlaying);
     },
     abort() {
       controller.abort();

@@ -15,7 +15,7 @@ const CHILD_TOKEN_TTL_MS = 25 * 60 * 1000;
  * 网盘转码流的分片可能落在任意 CDN 子域，浏览器直接请求会因 Referer/Cookie/跨域失败，
  * 因此必须让所有子请求都经过 /api/proxy/stream，由服务端补齐请求头。
  */
-function rewritePlaylistToProxy(text, baseUrl, tokenData) {
+export async function rewritePlaylistToProxy(text, baseUrl, tokenData) {
   const signChild = async (raw) => {
     const value = String(raw || '').trim();
     if (!value || value.startsWith('#')) return value;
@@ -34,12 +34,19 @@ function rewritePlaylistToProxy(text, baseUrl, tokenData) {
     });
     return `/api/proxy/stream?token=${encodeURIComponent(token)}`;
   };
-  return Promise.all(text.split(/\r?\n/).map(async (line) => {
+  return Promise.all(text.split(/\r?\n/).map(async (sourceLine) => {
+    let line = sourceLine;
     const trimmed = line.trim();
     if (!trimmed) return line;
     if (trimmed.startsWith('#')) {
-      // #EXT-X-KEY / #EXT-X-MAP 的 URI 属性同样需要代理（密钥请求也带凭据）。
-      return line.replace(/URI="([^"]+)"/g, (_match, uri) => signChild(uri));
+      // #EXT-X-KEY / #EXT-X-MAP 的 URI 属性同样需要代理（密钥/fMP4 初始化段请求也带凭据）。
+      // 注意：不能把 async signChild 直接传给 String.replace，否则会被转成 "[object Promise]"。
+      const matches = [...line.matchAll(/URI="([^"]+)"/g)];
+      for (const match of matches) {
+        const signed = await signChild(match[1]);
+        line = line.replace(match[0], `URI="${signed}"`);
+      }
+      return line;
     }
     return signChild(trimmed);
   })).then((lines) => lines.join('\n'));
