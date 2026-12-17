@@ -35,25 +35,17 @@ export default function LoginPage() {
       <section className="login-story">
         <div className="login-brand"><span className="brand-mark"><Clapperboard size={23} /></span><strong>幕间</strong></div>
         <div className="story-content">
-          <p className="eyebrow">A PRIVATE SCREENING ROOM</p>
-          <h1>好片不怕难找，<br /><em>看到哪都记得。</em></h1>
-          <p>把散落在微博、B站和网盘的片源收进同一间放映室。<br />字幕、备用链接和观看进度，都井井有条。</p>
+          <h1>私人放映室</h1>
+          <p>集中管理微博、B 站和网盘片源，随时继续上次的观看进度。</p>
           <div className="story-features">
             <span><Users size={16} />好友共享片库</span>
             <span><LockKeyhole size={16} />私人邀请访问</span>
           </div>
         </div>
-        <div className="story-stack" aria-hidden="true">
-          <div className="story-poster poster-a"><span>夜<br />航</span><small>NIGHT FLIGHT</small></div>
-          <div className="story-poster poster-b"><span>综<br />艺<br />档</span><small>EPISODE 08</small></div>
-          <div className="story-card"><span className="live-dot" /><div><strong>继续观看</strong><small>第 8 期 · 32:18</small></div><div className="mini-progress"><i /></div></div>
-        </div>
-        <p className="story-footnote">为少数认真看片的人保留一处角落。</p>
       </section>
       <section className="login-form-side">
         <div className="login-form-wrap">
-          <p className="eyebrow">WELCOME BACK</p>
-          <h2>回到放映室</h2>
+          <h2>登录片库</h2>
           <p className="muted">使用管理员分配的账号登录。本站不开放公开注册。</p>
           <form onSubmit={submit} className="login-form">
             <label className="field"><span className="field-label">用户名</span>
@@ -72,7 +64,6 @@ export default function LoginPage() {
               {submitting ? '正在验证…' : '进入片库'}<ArrowRight size={18} />
             </button>
           </form>
-          <p className="login-help">首次部署？管理员账号由服务端环境变量或启动日志生成。</p>
         </div>
       </section>
     </div>

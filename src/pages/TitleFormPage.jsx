@@ -122,7 +122,7 @@ export default function TitleFormPage() {
           <div className="form-card">
             <h2>海报</h2>
             <Poster title={{ name: form.name || '新作品' }} src={form.posterUrl} link={false} size="large" />
-            <Field label="海报图片 URL" hint="首版使用图片链接，需允许公开访问"><input type="url" value={form.posterUrl} onChange={(e) => update('posterUrl', e.target.value)} placeholder="https://…" /></Field>
+            <Field label="海报图片 URL" hint="豆瓣识别后自动填入，也可以粘贴其他公开图片链接"><input type="url" value={form.posterUrl} onChange={(e) => update('posterUrl', e.target.value)} placeholder="https://…" /></Field>
             <p className="form-hint">海报加载失败时会显示文字占位，不影响使用。</p>
           </div>
           <FormError>{error}</FormError>

@@ -9,6 +9,8 @@ import { useToast } from '../context/ToastContext.jsx';
 import Spinner from '../components/Spinner.jsx';
 import EmptyState from '../components/EmptyState.jsx';
 import DashPlayer from '../components/DashPlayer.jsx';
+import QuarkSubtitleDialog from '../components/QuarkSubtitleDialog.jsx';
+import SubtitleTrack from '../components/SubtitleTrack.jsx';
 import { SourceStatusBadge } from '../components/StatusBadge.jsx';
 import { episodeFullLabel, formatSeconds, formatFileSize } from '../lib/format.js';
 import { EMBED_PLATFORMS, PLATFORM_LABELS, buildParserSrc } from '../lib/constants.js';
@@ -28,6 +30,7 @@ export default function PlayerPage() {
   const [error, setError] = useState('');
   const [sourceId, setSourceId] = useState(searchParams.get('source') || '');
   const [subtitleId, setSubtitleId] = useState('');
+  const [subtitleDialog, setSubtitleDialog] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [saving, setSaving] = useState(false);
   const [playerError, setPlayerError] = useState('');
@@ -41,7 +44,7 @@ export default function PlayerPage() {
   const [manualMinutes, setManualMinutes] = useState('');
   const [stream, setStream] = useState(null);
   const [qualityKey, setQualityKey] = useState(null);
-  const [dashFailed, setDashFailed] = useState(false);
+  const [dashFailure, setDashFailure] = useState('');
   const [bilibiliMode, setBilibiliMode] = useState(() => localStorage.getItem('screening.bilibiliMode') || 'auto');
   const [netdiskMode, setNetdiskMode] = useState('transcode');
   const [embedNote, setEmbedNote] = useState('');
@@ -100,7 +103,7 @@ export default function PlayerPage() {
       const defaultSubtitle = result.subtitles.find((sub) => sub.id === result.episode.progress.lastSubtitleId)
         || result.subtitles.find((sub) => sub.isDefault && sub.hasFile && ['srt', 'vtt'].includes(sub.format))
         || result.subtitles.find((sub) => sub.hasFile && ['srt', 'vtt'].includes(sub.format));
-      if (defaultSubtitle) setSubtitleId(String(defaultSubtitle.id));
+      setSubtitleId(defaultSubtitle ? String(defaultSubtitle.id) : '');
     } catch (err) { setError(err.message); } finally { setLoading(false); }
   }, [episodeId, searchParams]);
 
@@ -117,6 +120,7 @@ export default function PlayerPage() {
       setNetdiskQueryFid('');
       setNetdiskFid('');
       setNetdiskProgress([]);
+      setSubtitleDialog(false);
     }
     load();
   }, [episodeId]); // 仅在路由分集变化时刷新；flushProgress 使用稳定的播放引用。
@@ -224,7 +228,7 @@ export default function PlayerPage() {
     setEmbedNote('');
     setStream(null);
     setQualityKey(null);
-    setDashFailed(false);
+    setDashFailure('');
     setManualMinutes('');
     setNetdisk(null);
     setNetdiskLoading(false);
@@ -276,7 +280,7 @@ export default function PlayerPage() {
       }
       if (source.platform === 'bilibili') {
         try {
-          // 播放方式：auto=服务端自动选（DASH 优先、H.264 优先）；d=强制 DASH 分片；
+          // 播放方式：auto=服务端优先使用 MP4 直链；d=强制 DASH 分片；
           // m80=MP4 直链（≤1080P）；embed=官方内嵌播放器。手动选过的清晰度优先于方式。
           const qnParam = qualityKey ? String(qualityKey) : (bilibiliMode === 'dash' ? 'd' : bilibiliMode === 'mp4' ? 'm80' : '');
           const query = qnParam ? `&qn=${encodeURIComponent(qnParam)}` : '';
@@ -505,7 +509,7 @@ export default function PlayerPage() {
     seekOnLoadRef.current = Number.isFinite(video?.currentTime) ? video.currentTime : 0;
     resumedRef.current = false;
     lastSaved.current = 0;
-    setDashFailed(false);
+    setDashFailure('');
     setQualityKey(String(nextKey));
   }
 
@@ -521,7 +525,7 @@ export default function PlayerPage() {
     setEmbedError('');
     setEmbedNote('');
     setQualityKey(null);
-    setDashFailed(false);
+    setDashFailure('');
     setBilibiliMode(String(nextMode));
     localStorage.setItem('screening.bilibiliMode', String(nextMode));
   }
@@ -549,6 +553,17 @@ export default function PlayerPage() {
     setStream(null);
     setNetdiskFid(String(nextFid));
     setNetdiskQueryFid(String(nextFid));
+  }
+
+  function useImportedSubtitle(imported) {
+    if (String(imported.episodeId) !== previousEpisodeId.current) return;
+    setData((current) => current && {
+      ...current,
+      subtitles: [imported, ...current.subtitles.filter((item) => item.id !== imported.id)],
+    });
+    setSubtitleId(String(imported.id));
+    setSubtitleDialog(false);
+    toast('已添加夸克字幕');
   }
 
   function changeSpeed(value) {
@@ -580,10 +595,11 @@ export default function PlayerPage() {
                 onPause={() => { rememberPosition(); saveProgress(true); }}
                 onEnded={markWatched}
                 onError={(message) => {
-                  // DASH 分片流播放失败时，先尝试 MP4 真实流（至少 1080P），最后再回退内嵌播放器。
-                  if (stream?.streamType === 'dash' && !dashFailed && source?.platform === 'bilibili') {
-                    setDashFailed(true);
-                    setPlayerError('DASH 分片加载失败，正在尝试 MP4 真实流…');
+                  // DASH 分片流播放失败时，先尝试 MP4 直链，最后再回退内嵌播放器。
+                  if (stream?.streamType === 'dash' && !dashFailure && source?.platform === 'bilibili') {
+                    const reason = message || 'DASH 分片加载失败';
+                    setDashFailure(reason);
+                    setPlayerError(`${reason}。正在尝试 MP4 直链…`);
                     setQualityKey('m80');
                     return;
                   }
@@ -725,9 +741,12 @@ export default function PlayerPage() {
 
           <div className="player-controls-panel">
             <label><span>片源</span><select value={sourceId} onChange={(e) => changeSource(e.target.value)}>{data.sources.map((item, index) => <option key={item.id} value={item.id}>{PLATFORM_LABELS[item.platform]} · {item.quality || item.groupName || `来源 ${index + 1}`}</option>)}</select></label>
-            <label><span>字幕</span><select value={subtitleId} onChange={(e) => setSubtitleId(e.target.value)} disabled={!playableSubtitles.length}><option value="">不加载字幕</option>{playableSubtitles.map((item) => <option key={item.id} value={item.id}>{item.groupName || '字幕'} · {item.variant === 'traditional' ? '繁体' : '简体'} · {item.format.toUpperCase()}</option>)}</select></label>
+            <label><span>字幕</span><select value={subtitleId} onChange={(e) => setSubtitleId(e.target.value)} disabled={!playableSubtitles.length}><option value="">不加载字幕</option>{playableSubtitles.map((item) => <option key={item.id} value={item.id}>{item.groupName || item.fileName || '字幕'}{item.variant === 'traditional' ? ' · 繁体' : item.variant === 'simplified' ? ' · 简体' : ''} · {item.format.toUpperCase()}</option>)}</select></label>
             {stream && stream.qualities.length > 0 && (
-              <label><span>清晰度</span><select value={String(stream.currentKey)} onChange={(e) => changeQuality(e.target.value)}>{stream.qualities.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}</select></label>
+              <label><span>清晰度</span><select value={String(stream.currentKey)} onChange={(e) => changeQuality(e.target.value)}>{stream.qualities.map((item) => {
+                const unsupported = item.videoCodecs && !window.MediaSource?.isTypeSupported(`video/mp4; codecs="${item.videoCodecs}"`);
+                return <option key={item.key} value={item.key} disabled={Boolean(unsupported)}>{item.label}{unsupported ? ' · 浏览器不支持' : ''}</option>;
+              })}</select></label>
             )}
             {source?.platform === 'bilibili' && (
               <label><span>播放方式</span><select value={bilibiliMode} onChange={(e) => changeBilibiliMode(e.target.value)}>
@@ -739,8 +758,11 @@ export default function PlayerPage() {
             )}
             <label><span>倍速</span><select value={speed} onChange={(e) => changeSpeed(e.target.value)} disabled={source?.platform !== 'direct' && !stream}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
             {source && <a href={source.url} target="_blank" rel="noreferrer" className="button button-ghost"><ExternalLink size={16} />外部打开</a>}
+            <div className="player-subtitle-actions">
+              <button type="button" className="button button-secondary button-small" onClick={() => setSubtitleDialog(true)}><Captions size={16} />识别夸克字幕</button>
+            </div>
           </div>
-          {subtitle && <p className="subtitle-support-note"><Captions size={15} />正在使用 {subtitle.groupName || '未标注字幕组'} 的 {subtitle.format.toUpperCase()} 字幕。若时间轴不同，请在详情页切换适用版本；ASS 特效字幕请下载后使用本地播放器。</p>}
+          {subtitle && <p className="subtitle-support-note"><Captions size={15} />正在使用 {subtitle.groupName || subtitle.fileName || '未标注字幕组'} 的 {subtitle.format.toUpperCase()} 字幕。若时间轴不同，请在详情页切换适用版本；ASS 特效字幕请下载后使用本地播放器。</p>}
           {source && source.platform !== 'direct' && !stream && mode === 'embed' && embed && (
             <p className="subtitle-support-note">
               <Captions size={15} />站内内嵌播放无法叠加本站字幕。
@@ -748,6 +770,14 @@ export default function PlayerPage() {
                 <button className="button button-ghost button-small" onClick={() => downloadFile(`/subtitles/${subtitle.id}/download`, subtitle.fileName).catch((err) => toast(err.message, 'error'))}><Download size={14} />下载字幕</button>
               )}
             </p>
+          )}
+          {source?.platform === 'bilibili' && dashFailure && (
+            <p className="subtitle-support-note">DASH 播放失败：{dashFailure}{stream?.streamType === 'mp4' ? '。已切换到 MP4 直链。' : embed ? '。已切换到官方内嵌播放器。' : ''}</p>
+          )}
+          {subtitleDialog && (
+            <QuarkSubtitleDialog key={episodeId} episodeId={episodeId}
+              source={source?.url.startsWith('https://pan.quark.cn/') ? source : null}
+              onClose={() => setSubtitleDialog(false)} onAdded={useImportedSubtitle} />
           )}
           {source?.extractCode && <p className="subtitle-support-note">提取码：<code>{source.extractCode}</code>{source.archivePassword ? ` · 解压密码：${source.archivePassword}` : ''}</p>}
         </div>

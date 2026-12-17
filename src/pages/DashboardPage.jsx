@@ -1,3 +1,4 @@
+import { posterImageUrl } from '../lib/posters.js';
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
@@ -42,9 +43,9 @@ export default function DashboardPage() {
 
       {hero && (
         <section className="continue-hero">
-          <div className="hero-backdrop" style={hero.posterUrl ? { backgroundImage: `linear-gradient(90deg, rgba(17,19,16,.98) 25%, rgba(17,19,16,.72) 65%, rgba(17,19,16,.35)), url(${JSON.stringify(hero.posterUrl).slice(1, -1)})` } : undefined} />
+          <div className="hero-backdrop" style={hero.posterUrl ? { backgroundImage: `linear-gradient(90deg, rgba(12,12,12,.98) 18%, rgba(15,15,15,.88) 46%, rgba(18,18,18,.32)), url(${JSON.stringify(posterImageUrl(hero.posterUrl)).slice(1, -1)})` } : undefined} />
           <div className="hero-content">
-            <p className="eyebrow"><span className="live-dot" />CONTINUE WATCHING</p>
+            <p className="eyebrow"><span className="live-dot" />继续观看</p>
             <h2>{hero.titleName}</h2>
             <p className="hero-episode">{hero.label}{hero.title ? ` · ${hero.title}` : ''}</p>
             <div className="hero-progress-line">

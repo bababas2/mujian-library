@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import SubtitleTrack from './SubtitleTrack.jsx';
 
 const HIGH_WATER_SECONDS = 30;
 const INDEX_CHUNK_BYTES = 262144;
@@ -55,6 +56,16 @@ function readBox(buffer, offset) {
   return { size, type, header };
 }
 
+async function requestRange(url, start, end, signal) {
+  const headers = { Range: `bytes=${start}-${end}` };
+  let response;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    response = await fetch(url, { headers, signal, cache: 'no-store' });
+    if (![502, 503, 504].includes(response.status) || attempt === 2) return response;
+    await response.body?.cancel().catch(() => {});
+  }
+}
+
 /** 从文件头逐块拉取，遍历 box 定位 moov 初始化段与 sidx 索引。 */
 async function loadIndex(url, signal) {
   let buffer = new Uint8Array(0);
@@ -62,7 +73,7 @@ async function loadIndex(url, signal) {
   for (;;) {
     const start = buffer.length;
     const end = start + INDEX_CHUNK_BYTES - 1;
-    const response = await fetch(url, { headers: { Range: `bytes=${start}-${end}` }, signal });
+    const response = await requestRange(url, start, end, signal);
     if (response.status !== 200 && response.status !== 206) throw new Error(`索引拉取失败 ${response.status}`);
     if (response.status === 200 && start > 0) throw new Error('视频源不支持分段索引');
     const totalHeader = /\/(\d+)$/.exec(response.headers.get('content-range') || '');
@@ -110,7 +121,7 @@ async function loadIndex(url, signal) {
 }
 
 function fetchRange(url, start, end, signal) {
-  return fetch(url, { headers: { Range: `bytes=${start}-${end}` }, signal })
+  return requestRange(url, start, end, signal)
     .then(async (response) => {
       if (response.status !== 200 && response.status !== 206) throw new Error(`分片拉取失败 ${response.status}`);
       if (response.status === 200 && start > 0) throw new Error('视频源不支持分段拉取');
@@ -151,9 +162,12 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
     onFatal?.(message);
   }
 
-  function bufferedEnd(sourceBuffer) {
+  function bufferedAhead(sourceBuffer, time) {
     const ranges = sourceBuffer.buffered;
-    return ranges.length > 0 ? ranges.end(ranges.length - 1) : 0;
+    for (let i = 0; i < ranges.length; i += 1) {
+      if (ranges.start(i) <= time && time < ranges.end(i)) return ranges.end(i) - time;
+    }
+    return 0;
   }
 
   function createTrack(sourceBuffer, url, index) {
@@ -166,7 +180,7 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
     });
     return {
       sourceBuffer, url, segments, timescale: index.timescale,
-      index: 0, init: index.init, queue: Promise.resolve(), pumping: false, needsPump: false,
+      index: 0, seekVersion: 0, init: index.init, queue: Promise.resolve(), pumping: false, needsPump: false,
     };
   }
 
@@ -214,12 +228,13 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
       do {
         track.needsPump = false;
         while (!controller.signal.aborted && track.index < track.segments.length) {
-          if (video.seeking) break;
-          if (bufferedEnd(track.sourceBuffer) - video.currentTime > HIGH_WATER_SECONDS) break;
+          if (bufferedAhead(track.sourceBuffer, video.currentTime) > HIGH_WATER_SECONDS) break;
+          const seekVersion = track.seekVersion;
           const segment = track.segments[track.index];
           track.index += 1;
           const bytes = await fetchRange(track.url, segment.start, segment.end, controller.signal);
           if (controller.signal.aborted) return;
+          if (seekVersion !== track.seekVersion) continue;
           await append(track, bytes);
         }
       } while (track.needsPump && !controller.signal.aborted);
@@ -249,11 +264,14 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
   function onSeeking() {
     for (const track of [tracks.v, tracks.a]) {
       if (!track) continue;
+      track.seekVersion += 1;
       track.index = seekIndex(track, video.currentTime);
       serialize(track, async () => {
         await waitForUpdateEnd(track.sourceBuffer);
         try { track.sourceBuffer.abort(); } catch { /* 忽略非追加状态的 abort */ }
       }).catch(() => {});
+      // MSE 需要先缓冲跳转位置的数据，浏览器随后才会触发 seeked。
+      pumpTrack(track);
     }
   }
   const onSeeked = () => pumpAll();
@@ -379,7 +397,7 @@ export default function DashPlayer({ stream, videoRef, subtitle, onLoadedMetadat
       onEnded={onEnded}
       onError={() => onError?.('视频解码失败：当前清晰度的编码可能不受浏览器支持')}
     >
-      {subtitle && <track key={subtitle.id} kind="subtitles" src={`/api/subtitles/${subtitle.id}/vtt`} srcLang={subtitle.language} label={`${subtitle.groupName || '字幕'} ${subtitle.variant === 'traditional' ? '繁体' : ''}`} default />}
+      <SubtitleTrack subtitle={subtitle} />
       你的浏览器不支持 HTML5 视频播放。
     </video>
   );

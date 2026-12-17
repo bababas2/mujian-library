@@ -1,6 +1,8 @@
+import path from 'node:path';
+import { platformCookie, platformCookieVersion } from '../platform-cookies.js';
 import { config } from '../config.js';
 import { HttpError, optionalUrl } from '../auth.js';
-import { extraStreamHostAllowed, signStreamUrl, streamUrlAllowed } from '../stream.js';
+import { extraStreamHostAllowed, signStreamUrl, streamProvider, streamUrlAllowed } from '../stream.js';
 
 /**
  * 夸克 / UC 分享解析：
@@ -25,7 +27,7 @@ const PROVIDERS = {
     origin: 'https://pan.quark.cn',
     referer: 'https://pan.quark.cn/',
     apiBase: () => config.quarkApiBase,
-    cookie: () => config.quarkCookie,
+    cookie: () => platformCookie('quark'),
   },
   uc: {
     label: 'UC 网盘',
@@ -121,6 +123,7 @@ async function apiRequest(provider, pathname, options = {}) {
         ...(cookie ? { Cookie: cookie } : {}),
       },
       ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+      redirect: provider === 'quark' ? 'error' : 'follow',
       signal: AbortSignal.timeout(REQUEST_TIMEOUT),
     });
   } catch {
@@ -190,7 +193,8 @@ function shareErrorMessage(provider, error) {
 async function getShareSession(parsed) {
   const profile = PROVIDERS[parsed.provider];
   const cookie = profile.cookie();
-  const cacheKey = `${parsed.provider}:${parsed.pwdId}:${parsed.passcode}:${cookie ? 'auth' : 'guest'}`;
+  const cookieVersion = parsed.provider === 'quark' ? platformCookieVersion('quark') : 0;
+  const cacheKey = `${parsed.provider}:${cookieVersion}:${parsed.pwdId}:${parsed.passcode}:${cookie ? 'auth' : 'guest'}`;
   const cached = shareCache.get(cacheKey);
   if (cached && Date.now() - cached.at < CACHE_TTL) return cached;
 
@@ -208,7 +212,7 @@ async function getShareSession(parsed) {
   const stoken = String(tokenPayload.data?.stoken || '');
   if (!stoken) throw new HttpError(502, '网盘没有返回分享访问令牌，请检查链接与提取码');
 
-  const session = { at: Date.now(), key: cacheKey, provider: parsed.provider, pwdId: parsed.pwdId, stoken, jar, files: null, truncated: false };
+  const session = { at: Date.now(), key: cacheKey, provider: parsed.provider, pwdId: parsed.pwdId, stoken, jar, cookieVersion, files: null, truncated: false };
   if (shareCache.size >= 50) {
     const oldest = shareCache.keys().next().value;
     if (oldest) shareCache.delete(oldest);
@@ -243,8 +247,13 @@ async function listDirectory(session, pdirFid) {
   return entries;
 }
 
-async function collectVideoFiles(session) {
-  if (session.files) return session.files;
+function isPlayableSubtitle(name) {
+  return ['.srt', '.vtt'].includes(path.extname(name).toLowerCase());
+}
+
+async function collectShareFiles(session, subtitles = false) {
+  const cacheField = subtitles ? 'subtitles' : 'files';
+  if (session[cacheField]) return session[cacheField];
   const files = [];
   let queue = [{ fid: '0', path: '', depth: 0 }];
   const visited = new Set();
@@ -282,7 +291,7 @@ async function collectVideoFiles(session) {
           } else {
             truncated = true;
           }
-        } else if (isVideo(name)) {
+        } else if (subtitles ? isPlayableSubtitle(name) : isVideo(name)) {
           files.push({
             fid,
             shareFidToken: String(item.share_fid_token || ''),
@@ -298,7 +307,7 @@ async function collectVideoFiles(session) {
   }
 
   const result = { files, truncated };
-  session.files = result;
+  session[cacheField] = result;
   session.at = Date.now();
   return result;
 }
@@ -320,7 +329,9 @@ const RESOLUTION_LABELS = { low: '流畅', normal: '标清', high: '高清', sup
 // 夸克 / UC 对分享文件的下载直链有账号等级限制（非会员大文件报 “download file size limit”，
 // UC 非会员甚至会换成宣传片），因此视频一律优先走 file/v2/play 的转码播放流，下载直链只作兜底。
 const playCache = new Map();
-const PLAY_CACHE_TTL = 30 * 60 * 1000;
+const PLAY_TOKEN_TTL = 25 * 60 * 1000;
+// 缓存命中时为刚拿到播放地址的客户端预留至少 5 分钟。
+const PLAY_CACHE_TTL = PLAY_TOKEN_TTL - 5 * 60 * 1000;
 const PLAY_CACHE_LIMIT = 200;
 
 function isBrowserFriendlyName(name) {
@@ -399,6 +410,7 @@ async function resolveNetdiskStream(session, file, qualityKey) {
   // 直链 / 播放地址按取链时的 Cookie 签发，必须在接口响应轮换 Cookie 之前快照。
   const credential = {
     cookie: session.jar.header(),
+    cookieVersion: session.cookieVersion,
     userAgent: NETDISK_UA,
     referer: profile.referer,
     origin: profile.origin,
@@ -427,7 +439,7 @@ async function resolveNetdiskStream(session, file, qualityKey) {
           'User-Agent': NETDISK_UA,
           Referer: profile.referer,
           Origin: profile.origin,
-          Cookie: credential.cookie,
+          ...(new URL(probeUrl).protocol === 'https:' && streamProvider(probeUrl) === session.provider && credential.cookie ? { Cookie: credential.cookie } : {}),
           Range: 'bytes=0-4095',
         },
         redirect: 'manual',
@@ -435,10 +447,14 @@ async function resolveNetdiskStream(session, file, qualityKey) {
       });
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         const location = response.headers.get('location');
-        response.body?.cancel?.();
-        if (!location) break;
+        await response.body?.cancel().catch(() => {});
+        if (!location || hop === 3) throw new Error('播放地址重定向失败');
         probeUrl = new URL(location, probeUrl).toString();
         continue;
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error(`播放地址探测返回 HTTP ${response.status}`);
       }
       const contentType = String(response.headers.get('content-type') || '');
       // 只读首个数据块并立即取消：即使上游忽略 Range 返回完整 40GB 文件，
@@ -451,7 +467,7 @@ async function resolveNetdiskStream(session, file, qualityKey) {
         await reader.cancel().catch(() => {});
       }
       const text = Buffer.from(head).toString('utf8').trimStart();
-      hls = /mpegurl/i.test(contentType) || /^#EXTM3U/.test(text) || /\.m3u8(\?|$)/i.test(probeUrl);
+      hls = /mpegurl/i.test(contentType) || /^#EXTM3U/.test(text);
       console.log(`[netdisk] 播放探测 fid=${file.fid} ${chosen.label} status=${response.status} type=${contentType || '-'} => ${hls ? 'HLS' : '渐进式/fMP4'}`);
       break;
     }
@@ -460,7 +476,7 @@ async function resolveNetdiskStream(session, file, qualityKey) {
   }
 
   const token = signStreamUrl(chosen.url, {
-    ttlMs: 25 * 60 * 1000,
+    ttlMs: PLAY_TOKEN_TTL,
     provider: session.provider,
     credential,
   });
@@ -474,7 +490,7 @@ async function resolveNetdiskStream(session, file, qualityKey) {
   return value;
 }
 
-async function resolveDownloadUrl(session, file) {
+async function getDownloadTarget(session, file) {
   const profile = PROVIDERS[session.provider];
   // 直链按取链请求携带的 Cookie 签发，必须在接口响应轮换 Cookie 之前快照。
   const cookieSnapshot = session.jar.header();
@@ -536,22 +552,123 @@ async function resolveDownloadUrl(session, file) {
     throw new Error(`下载地址域名（${host}）不在允许范围内，请联系管理员检查代理白名单`);
   }
 
-  const token = signStreamUrl(downloadUrl, {
-    ttlMs: 25 * 60 * 1000,
-    provider: session.provider,
+  return {
+    url: parsed,
     credential: {
       cookie: cookieSnapshot,
+      cookieVersion: session.cookieVersion,
       userAgent: NETDISK_UA,
       referer: profile.referer,
       origin: profile.origin,
     },
-  });
+  };
+}
+
+async function resolveDownloadUrl(session, file) {
+  const { url, credential } = await getDownloadTarget(session, file);
+  const token = signStreamUrl(url.href, { ttlMs: 25 * 60 * 1000, provider: session.provider, credential });
   return `/api/proxy/stream?token=${encodeURIComponent(token)}`;
+}
+
+async function quarkSubtitleFiles(rawUrl, passcode) {
+  const parsed = parseNetdiskUrl(rawUrl, passcode);
+  if (parsed.provider !== 'quark') throw new HttpError(400, '请选择夸克网盘分享链接');
+  if (!platformCookie('quark')) throw new HttpError(409, '请先在管理页设置夸克网盘 Cookie');
+  let session = await getShareSession(parsed);
+  let result;
+  try {
+    result = await collectShareFiles(session, true);
+  } catch (error) {
+    if (error.status !== 502) throw error;
+    shareCache.delete(session.key);
+    session = await getShareSession(parsed);
+    result = await collectShareFiles(session, true);
+  }
+  return { session, ...result };
+}
+
+export async function listQuarkSubtitles(rawUrl, passcode) {
+  const { files, truncated } = await quarkSubtitleFiles(rawUrl, passcode);
+  return { files: files.map(({ fid, name, path, size }) => ({ fid, name, path, size })), truncated };
+}
+
+export async function downloadQuarkSubtitle(rawUrl, passcode, fid) {
+  const { session, files } = await quarkSubtitleFiles(rawUrl, passcode);
+  const file = files.find((item) => item.fid === fid);
+  if (!file) throw new HttpError(404, '分享中找不到这份 SRT 或 VTT 字幕');
+  if (file.size > config.maxSubtitleSize) throw new HttpError(413, '字幕文件超过大小限制');
+
+  let target;
+  try {
+    target = await getDownloadTarget(session, file);
+  } catch (error) {
+    throw new HttpError(502, error.message || '夸克网盘未返回字幕下载地址');
+  }
+  let url = target.url;
+  const signal = AbortSignal.timeout(REQUEST_TIMEOUT);
+  for (let hop = 0; hop <= 4; hop += 1) {
+    const owned = url.hostname === 'quark.cn' || url.hostname.endsWith('.quark.cn');
+    if (url.protocol !== 'https:' || (!owned && !extraStreamHostAllowed(url.hostname))
+      || !(await streamUrlAllowed(url.href, { provider: 'quark' }))) {
+      throw new HttpError(502, '夸克返回了无法使用的字幕下载地址');
+    }
+
+    let response;
+    try {
+      response = await fetch(url, {
+        redirect: 'manual',
+        signal,
+        headers: {
+          Referer: target.credential.referer,
+          'User-Agent': target.credential.userAgent,
+          ...(owned && target.credential.cookie ? { Cookie: target.credential.cookie } : {}),
+        },
+      });
+    } catch {
+      throw new HttpError(502, '无法连接夸克字幕下载服务，请稍后重试');
+    }
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      await response.body?.cancel().catch(() => {});
+      const location = response.headers.get('location');
+      if (!location || hop === 4) throw new HttpError(502, '夸克字幕下载跳转失败');
+      try {
+        url = new URL(location, url);
+      } catch {
+        throw new HttpError(502, '夸克返回了无效的字幕下载地址');
+      }
+      continue;
+    }
+    if (!response.ok || !response.body) {
+      await response.body?.cancel().catch(() => {});
+      throw new HttpError(502, `夸克字幕下载失败（HTTP ${response.status}）`);
+    }
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      if (Number(response.headers.get('content-length')) > config.maxSubtitleSize) {
+        throw new HttpError(413, '字幕文件超过大小限制');
+      }
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > config.maxSubtitleSize) throw new HttpError(413, '字幕文件超过大小限制');
+        chunks.push(value);
+      }
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(502, '夸克字幕下载中断，请稍后重试');
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    return { name: file.name, buffer: Buffer.concat(chunks, size) };
+  }
 }
 
 export function netdiskCookieStatus() {
   return {
-    quarkCookie: Boolean(config.quarkCookie),
+    quarkCookie: Boolean(platformCookie('quark')),
     ucCookie: Boolean(config.ucCookie),
   };
 }
@@ -561,13 +678,13 @@ export async function resolveNetdisk(rawUrl, selectedFid, fallbackPasscode = '',
   let session = await getShareSession(parsed);
   let collected;
   try {
-    collected = await collectVideoFiles(session);
+    collected = await collectShareFiles(session);
   } catch (error) {
     // 缓存的 stoken 可能已过期：淘汰后重新换取一次，仍失败则把原因返回给前端。
     if (error.status >= 500) {
       shareCache.delete(session.key);
       session = await getShareSession(parsed);
-      collected = await collectVideoFiles(session);
+      collected = await collectShareFiles(session);
     } else {
       throw error;
     }
@@ -596,7 +713,7 @@ export async function resolveNetdisk(rawUrl, selectedFid, fallbackPasscode = '',
       console.log(`[netdisk] 手动下载直链模式成功（fid=${selected.fid}）`);
     } catch (downloadError) {
       console.error(`[netdisk] 手动下载直链模式失败（fid=${selected.fid}）：${downloadError.message || downloadError}`);
-      playError = `${downloadError.message || '获取下载直链失败'}${/登录态|Cookie/i.test(String(downloadError.message || '')) ? '；请在本机 .env 更新对应 Cookie 后重启服务' : ''}`;
+      playError = `${downloadError.message || '获取下载直链失败'}${/登录态|Cookie/i.test(String(downloadError.message || '')) ? '；请更新对应平台的 Cookie 后重试' : ''}`;
     }
   } else {
     try {
@@ -619,7 +736,7 @@ export async function resolveNetdisk(rawUrl, selectedFid, fallbackPasscode = '',
           shareCache.delete(session.key);
         }
         if (error.code === 31001 || /登录态|Cookie/i.test(playError)) {
-          playError += '；请在本机 .env 更新对应 Cookie 后重启服务';
+          playError += '；请更新对应平台的 Cookie 后重试';
         } else if (/size limit|文件过大/i.test(String(downloadError.message || ''))) {
           playError += '（这类超大文件需要夸克会员账号才能直链下载，且暂无转码流；建议换用体积较小的分享源）';
         } else if (/准备下载直链/i.test(String(downloadError.message || ''))) {

@@ -82,7 +82,6 @@ export default function AppLayout() {
             <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索作品、字幕组、备注…" aria-label="搜索片库" />
             <kbd>↵</kbd>
           </form>
-          <button className="button button-secondary top-add" onClick={() => navigate('/titles/new')}><Plus size={17} />添加</button>
           <button className="top-avatar" onClick={() => navigate('/profile')} aria-label="个人中心">{user?.displayName?.slice(0, 1).toUpperCase()}</button>
         </header>
         <main className="page-content"><Outlet /></main>

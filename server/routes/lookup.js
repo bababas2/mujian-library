@@ -1,6 +1,7 @@
 import express from 'express';
-import { HttpError, optionalUrl } from '../auth.js';
+import { HttpError, optionalUrl, requireAdmin } from '../auth.js';
 import { config } from '../config.js';
+import { platformCookie, hasSavedPlatformCookie, platformCookieVersion, setPlatformCookie } from '../platform-cookies.js';
 import { signStreamUrl, safeHostOf } from '../stream.js';
 import { netdiskCookieStatus, resolveNetdisk } from './netdisk.js';
 
@@ -96,7 +97,7 @@ function writeStreamCache(key, payload) {
  * B 站 playurl 会返回主节点 + 备用节点，不同地区/网络能连上的节点不同，
  * 解析阶段就挑一个确认可用的，避免浏览器端播放器报流加载失败。
  */
-async function probeStreamUrl(url, { referer, cookie }) {
+async function probeStreamUrl(url, { referer }) {
   let current = String(url);
   for (let hop = 0; hop <= 4; hop += 1) {
     let response;
@@ -110,7 +111,6 @@ async function probeStreamUrl(url, { referer, cookie }) {
             Accept: '*/*',
             Range: 'bytes=0-1023',
             ...(referer ? { Referer: referer } : {}),
-            ...(cookie ? { Cookie: cookie } : {}),
           },
           redirect: 'manual',
           signal: controller.signal,
@@ -151,11 +151,11 @@ function qnLabelsOf(data) {
 async function buildBilibiliStream(parsed, cid, qnNumber, platform, meta) {
   const base = config.bilibiliApiBase.replace(/\/+$/, '');
   const query = parsed.bvid ? `bvid=${parsed.bvid}` : `aid=${parsed.aid}`;
-  const cookie = config.bilibiliCookie;
+  const cookie = platformCookie('bilibili');
   // platform=pc 在登录 Cookie 下可拿到 1080P 的 MP4；html5 最高只有 720P，作为兜底链路。
   const play = await fetchJson(
     `${base}/x/player/playurl?${query}&cid=${cid}&qn=${qnNumber}&fnval=1&fnver=0&fourk=1&platform=${platform}&high_quality=1`,
-    { referer: BILIBILI_REFERER, cookie },
+    { referer: BILIBILI_REFERER, cookie, redirect: 'error' },
   );
   const data = play.ok ? play.data?.data : null;
   const durl = Array.isArray(data?.durl) ? data.durl[0] : null;
@@ -169,7 +169,7 @@ async function buildBilibiliStream(parsed, cid, qnNumber, platform, meta) {
   let lastProbe = null;
   let chosen = null;
   for (const candidate of candidates) {
-    const probe = await probeStreamUrl(candidate, { referer: BILIBILI_REFERER, cookie });
+    const probe = await probeStreamUrl(candidate, { referer: BILIBILI_REFERER });
     if (probe.ok) {
       chosen = candidate;
       break;
@@ -210,10 +210,10 @@ async function buildBilibiliStream(parsed, cid, qnNumber, platform, meta) {
 async function buildBilibiliDash(parsed, cid, meta) {
   const base = config.bilibiliApiBase.replace(/\/+$/, '');
   const query = parsed.bvid ? `bvid=${parsed.bvid}` : `aid=${parsed.aid}`;
-  const cookie = config.bilibiliCookie;
+  const cookie = platformCookie('bilibili');
   const play = await fetchJson(
     `${base}/x/player/playurl?${query}&cid=${cid}&qn=120&fnval=16&fnver=0&fourk=1&platform=pc&high_quality=1`,
-    { referer: BILIBILI_REFERER, cookie },
+    { referer: BILIBILI_REFERER, cookie, redirect: 'error' },
   );
   const data = play.ok ? play.data?.data : null;
   const dash = data?.dash;
@@ -234,8 +234,9 @@ async function buildBilibiliDash(parsed, cid, meta) {
   if (!audio?.base_url) return { error: 'B 站 DASH 流缺少可用的音频轨' };
 
   const qualities = [...byQn.keys()].sort((a, b) => b - a).map((qn) => {
-    const hevc = /hev1|hvc1/i.test(String(byQn.get(qn).codecs));
-    return { key: `d${qn}`, label: `${labels.get(qn) || `${qn}P`}${hevc ? '（HEVC）' : ''}` };
+    const videoCodecs = String(byQn.get(qn).codecs || '');
+    const hevc = /hev1|hvc1/i.test(videoCodecs);
+    return { key: `d${qn}`, label: `${labels.get(qn) || `${qn}P`}${hevc ? '（HEVC）' : ''}`, videoCodecs };
   });
   const timelength = Number(data.timelength);
   const durationSeconds = timelength > 0 ? timelength / 1000 : Number(meta?.duration) || 0;
@@ -246,7 +247,7 @@ async function buildBilibiliDash(parsed, cid, meta) {
       .filter(Boolean)
       .slice(0, 3);
     for (const candidate of candidates) {
-      const probe = await probeStreamUrl(candidate, { referer: BILIBILI_REFERER, cookie });
+      const probe = await probeStreamUrl(candidate, { referer: BILIBILI_REFERER });
       if (probe.ok) return candidate;
     }
     // 服务器侧探测失败时仍让浏览器端通过代理尝试主地址，避免高画质被错误丢弃。
@@ -294,10 +295,10 @@ async function buildBilibiliDash(parsed, cid, meta) {
 async function resolveBilibiliStream(parsed, qnKey) {
   const base = config.bilibiliApiBase.replace(/\/+$/, '');
   const query = parsed.bvid ? `bvid=${parsed.bvid}` : `aid=${parsed.aid}`;
-  const cookie = config.bilibiliCookie;
+  const cookie = platformCookie('bilibili');
   let meta = null;
   let cid = null;
-  const view = await fetchJson(`${base}/x/web-interface/view?${query}`, { referer: BILIBILI_REFERER, cookie });
+  const view = await fetchJson(`${base}/x/web-interface/view?${query}`, { referer: BILIBILI_REFERER, cookie, redirect: 'error' });
   const pages = view.ok ? view.data?.data?.pages : null;
   if (Array.isArray(pages) && pages.length > 0) {
     const page = pages[Math.min(parsed.page, pages.length) - 1];
@@ -309,7 +310,7 @@ async function resolveBilibiliStream(parsed, qnKey) {
     };
   } else {
     // view 接口可能被风控拦截：改用轻量的分 P 列表接口兜底。
-    const pagelist = await fetchJson(`${base}/x/player/pagelist?${query}`, { referer: BILIBILI_REFERER, cookie });
+    const pagelist = await fetchJson(`${base}/x/player/pagelist?${query}`, { referer: BILIBILI_REFERER, cookie, redirect: 'error' });
     const list = pagelist.ok ? pagelist.data?.data : null;
     if (Array.isArray(list) && list.length > 0) {
       const page = list[Math.min(parsed.page, list.length) - 1];
@@ -370,11 +371,11 @@ router.get('/bilibili', async (req, res) => {
   const parsed = parseBilibili(url);
   if (!parsed) throw new HttpError(400, message);
   if (parsed.supported === false) return res.json({ ...parsed, mode: 'embed', streamError: null });
-  if (!config.bilibiliCookie) {
+  if (!platformCookie('bilibili')) {
     return res.json({ ...parsed, mode: 'embed', streamError: '未配置 B 站 Cookie，清晰度受限' });
   }
   const wanted = /^(m\d*|d\d*)$/.test(String(req.query.qn || '')) ? String(req.query.qn) : 'auto';
-  const cacheKey = `${parsed.bvid || `av${parsed.aid}`}:${parsed.page}:${wanted}`;
+  const cacheKey = `bilibili:${platformCookieVersion('bilibili')}:${parsed.bvid || `av${parsed.aid}`}:${parsed.page}:${wanted}`;
   const cached = readStreamCache(cacheKey);
   if (cached) return res.json({ ...parsed, mode: 'stream', ...cached });
   const stream = await resolveBilibiliStream(parsed, wanted);
@@ -385,7 +386,51 @@ router.get('/bilibili', async (req, res) => {
   res.json({ ...parsed, mode: 'embed', streamError: stream.error });
 });
 
-let loginCheckCache = { at: 0, valid: false };
+let loginCheckCache = { at: 0, valid: null };
+
+function updateBilibiliCookie(cookie) {
+  setPlatformCookie('bilibili', cookie);
+  loginCheckCache = { at: 0, valid: null };
+  for (const key of streamCache.keys()) {
+    if (key.startsWith('bilibili:')) streamCache.delete(key);
+  }
+}
+
+router.put('/bilibili-cookie', requireAdmin, (req, res) => {
+  const raw = req.body?.cookie;
+  if (typeof raw !== 'string' || raw.length > 8192) throw new HttpError(400, '请输入有效的 B 站 SESSDATA');
+  const text = raw.trim().replace(/^cookie:\s*/i, '');
+  const session = text.match(/(?:^|;\s*)SESSDATA=([^;]+)/)?.[1]?.trim() || text;
+  if (!/^[A-Za-z0-9._,%+~:-]{16,2048}$/.test(session)) {
+    throw new HttpError(400, '请输入 SESSDATA 的值，或包含 SESSDATA 的完整 Cookie');
+  }
+  updateBilibiliCookie(`SESSDATA=${session}`);
+  res.status(204).end();
+});
+
+router.delete('/bilibili-cookie', requireAdmin, (_req, res) => {
+  updateBilibiliCookie('');
+  res.status(204).end();
+});
+
+for (const [provider, label] of [['quark', '夸克网盘'], ['weibo', '微博']]) {
+  router.put(`/${provider}-cookie`, requireAdmin, (req, res) => {
+    const raw = req.body?.cookie;
+    if (typeof raw !== 'string' || raw.length > 8192) throw new HttpError(400, `请输入${label}的完整 Cookie`);
+    const parts = raw.trim().replace(/^cookie:\s*/i, '').split(';').map((part) => part.trim()).filter(Boolean);
+    const pair = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+=[\x21-\x3A\x3C-\x7E]*$/;
+    if (!parts.length || parts.some((part) => !pair.test(part))) {
+      throw new HttpError(400, `请输入${label}的完整 Cookie，格式为名称=值，多项之间用分号分隔`);
+    }
+    setPlatformCookie(provider, parts.join('; '));
+    res.status(204).end();
+  });
+
+  router.delete(`/${provider}-cookie`, requireAdmin, (_req, res) => {
+    setPlatformCookie(provider, '');
+    res.status(204).end();
+  });
+}
 
 /**
  * 探测 B 站 Cookie 是否真的生效（登录态）。
@@ -393,30 +438,36 @@ let loginCheckCache = { at: 0, valid: false };
  * 因此用“是否拿到高于 720P 的档位”判断，比 nav 接口更抗风控。
  */
 async function bilibiliLoginValid() {
-  if (!config.bilibiliCookie) return false;
+  const cookie = platformCookie('bilibili');
+  if (!cookie) return null;
+  const version = platformCookieVersion('bilibili');
   if (Date.now() - loginCheckCache.at < 5 * 60 * 1000) return loginCheckCache.valid;
   const base = config.bilibiliApiBase.replace(/\/+$/, '');
   const play = await fetchJson(
     `${base}/x/player/playurl?bvid=BV1GJ411x7h7&cid=91102397&qn=120&fnval=16&fnver=0&fourk=1&platform=pc&high_quality=1`,
-    { referer: BILIBILI_REFERER, cookie: config.bilibiliCookie },
+    { referer: BILIBILI_REFERER, cookie, redirect: 'error' },
   );
   const qualities = play.ok ? play.data?.data?.accept_quality : null;
-  const valid = Array.isArray(qualities) && qualities.some((value) => Number(value) > 64);
+  const valid = Array.isArray(qualities) ? qualities.some((value) => Number(value) > 64) : null;
+  if (version !== platformCookieVersion('bilibili')) return null;
   loginCheckCache = { at: Date.now(), valid };
-  console.log(`[bilibili] Cookie 登录态检测：${valid ? '有效' : '无效'}（返回档位 ${Array.isArray(qualities) ? qualities.join('/') : '无'}）`);
+  console.log(`[bilibili] Cookie 登录态检测：${valid === null ? '无法检测' : valid ? '有效' : '未返回高清档位'}（返回档位 ${Array.isArray(qualities) ? qualities.join('/') : '无'}）`);
   return valid;
 }
 
 router.get('/status', async (_req, res) => {
   let bilibiliLogin = null;
-  if (config.bilibiliCookie) {
+  if (platformCookie('bilibili')) {
     bilibiliLogin = await bilibiliLoginValid().catch(() => null);
   }
   res.json({
-    bilibiliCookie: Boolean(config.bilibiliCookie),
-    // null 表示无法判断（接口被风控）；false 表示 Cookie 未生效，清晰度会被限制在 720P
+    bilibiliCookie: Boolean(platformCookie('bilibili')),
+    bilibiliCookieSaved: hasSavedPlatformCookie('bilibili'),
+    // null 表示无法判断；false 表示测试视频未返回高于 720P 的档位。
     bilibiliLogin,
-    weiboCookie: Boolean(config.weiboCookie),
+    weiboCookie: Boolean(platformCookie('weibo')),
+    weiboCookieSaved: hasSavedPlatformCookie('weibo'),
+    quarkCookieSaved: hasSavedPlatformCookie('quark'),
     ...netdiskCookieStatus(),
   });
 });
@@ -526,9 +577,15 @@ function collectWeiboStreams(info) {
   const push = (key, label, url) => {
     const text = String(label || '').trim();
     if (!text || typeof url !== 'string' || !/^https?:\/\/\S+$/i.test(url)) return;
-    // 分数取负让高分（更清晰）排前面；HEVC 同画质排到 h264 后面。
-    const score = weiboQualityScore(text) - (/HEVC/i.test(text) ? 0.2 : 0);
-    found.push({ key, label: text.replace(/\s+/g, ' '), url: url.trim(), priority: -score });
+    let target;
+    try {
+      target = new URL(url);
+    } catch {
+      return;
+    }
+    if (/\.(?:jpe?g|png|webp|gif|avif)(?:$|\/)/i.test(target.pathname)) return;
+    if (target.protocol === 'http:' && target.hostname.endsWith('.weibocdn.com')) target.protocol = 'https:';
+    found.push({ key, label: text.replace(/\s+/g, ' '), url: target.href });
   };
   const urls = info.urls && typeof info.urls === 'object' ? info.urls : {};
   for (const [key, value] of Object.entries(urls)) {
@@ -536,6 +593,8 @@ function collectWeiboStreams(info) {
   }
   const playback = Array.isArray(info.playback_list) ? info.playback_list : [];
   for (const [index, item] of playback.entries()) {
+    const mime = String(item?.play_info?.mime || '').toLowerCase();
+    if (mime && !mime.startsWith('video/') && !mime.includes('mpegurl')) continue;
     const url = item?.play_info?.url;
     if (typeof url !== 'string' || !/^https?:\/\/\S+$/i.test(url)) continue;
     const label = String(item?.play_info?.quality_label || item?.play_info?.quality || '播放').trim();
@@ -555,30 +614,41 @@ function collectWeiboStreams(info) {
     const value = typeof info[field] === 'string' ? info[field] : '';
     push(field, WEIBO_QUALITY_LABELS[field], value);
   }
-  const sorted = found.sort((a, b) => a.priority - b.priority);
-  const unique = [];
-  for (const item of sorted) {
-    const duplicate = unique.find(
-      (candidate) => candidate.url === item.url || (!item.label.includes('HEVC') && !candidate.label.includes('HEVC') && candidate.label === item.label),
-    );
-    if (duplicate) continue;
-    unique.push({ key: item.key, label: item.label, url: item.url });
-  }
-  return unique;
+  return mergeWeiboStreams(found);
 }
 
-/** 合并多个来源的清晰度列表：按地址去重，保持各自顺序里的最优。 */
 function mergeWeiboStreams(...lists) {
-  const seen = new Set();
-  const merged = [];
-  for (const item of lists.filter(Boolean).flat()) {
-    const identity = `${item.label}|${item.url}`;
-    if (seen.has(item.url) || seen.has(identity)) continue;
-    seen.add(item.url);
-    seen.add(identity);
-    merged.push(item);
+  const streams = lists.flat().map((item) => {
+    const url = new URL(item.url);
+    const cdnFile = url.hostname.endsWith('.weibocdn.com') && /\.mp4$/i.test(url.pathname);
+    const template = cdnFile ? url.searchParams.get('template') : null;
+    const dimensions = /^(\d{3,4})x(\d{3,4})(?:\.|$)/i.exec(template || '');
+    const explicit = /(\d{3,4})\s*p\b/i.exec(item.label);
+    const resolution = explicit ? Number(explicit[1]) : dimensions ? Math.min(Number(dimensions[1]), Number(dimensions[2])) : 0;
+    const hevc = /HEVC/i.test(item.label);
+    const label = resolution >= 200 && resolution <= 4320 ? `${resolution}P${hevc ? ' HEVC' : ''}` : item.label;
+    return {
+      ...item, label,
+      // CDN 签名参数可能不同；文件路径与转码模板相同时仍是同一清晰度。
+      identity: cdnFile && template ? `${url.origin}${url.pathname}?${template}` : url.href,
+      priority: (explicit ? 2 : 0) + (item.key.startsWith('playback:') ? 1 : 0),
+      score: weiboQualityScore(label) - (hevc ? 0.2 : 0),
+    };
+  });
+
+  streams.sort((a, b) => b.priority - a.priority);
+  const seenFiles = new Set();
+  const seenLabels = new Set();
+  const unique = [];
+  for (const item of streams) {
+    const label = item.label.toUpperCase();
+    if (seenFiles.has(item.identity) || seenLabels.has(label)) continue;
+    seenFiles.add(item.identity);
+    seenLabels.add(label);
+    unique.push(item);
   }
-  return merged.sort((a, b) => a.priority - b.priority);
+  return unique.sort((a, b) => b.score - a.score)
+    .map(({ key, label, url }) => ({ key, label, url }));
 }
 
 function weiboDuration(info) {
@@ -602,11 +672,12 @@ async function resolveWeiboByMidMobile(mid) {
   const result = await fetchJson(`${base}/statuses/show?id=${mid}`, {
     userAgent: WEIBO_MOBILE_UA,
     referer: `https://m.weibo.cn/detail/${mid}`,
-    cookie: config.weiboCookie,
+    cookie: platformCookie('weibo'),
+    redirect: 'error',
   });
   const payload = result.ok ? result.data : null;
   if (!payload || Number(payload.ok) !== 1 || !payload.data) {
-    return { error: payload?.msg || payload?.message || '微博接口没有返回这条内容（可能需要配置 WEIBO_COOKIE）' };
+    return { error: payload?.msg || payload?.message || '微博接口没有返回这条内容（可能需要在管理页配置微博 Cookie）' };
   }
   const info = payload.data.page_info?.media_info;
   const streams = collectWeiboStreams(info);
@@ -619,11 +690,12 @@ async function resolveWeiboByMidMobile(mid) {
  * playback_list 里的清晰度最全（高清 1080P / 高清 720P / 标清 480P）。
  */
 async function resolveWeiboByMidAjax(mid) {
-  if (!config.weiboCookie) return null;
+  if (!platformCookie('weibo')) return null;
   const result = await fetchJson(`https://weibo.com/ajax/statuses/show?id=${mid}`, {
     userAgent: BROWSER_UA,
     referer: `https://weibo.com/detail/${mid}`,
-    cookie: config.weiboCookie,
+    cookie: platformCookie('weibo'),
+    redirect: 'error',
   });
   if (!result.ok || !result.data) return null;
   const info = result.data.page_info?.media_info;
@@ -643,15 +715,15 @@ async function resolveWeiboByMid(mid) {
       durationSeconds: ajax.durationSeconds || mobile.durationSeconds,
     };
   }
-  // ajax 只是锦上添花；失败时保留 mobile 的结果（或错误信息）。
-  return mobile;
+  return ajax?.streams?.length ? ajax : mobile;
 }
 
 /** 从 tv/show 页面 HTML 里挖 mid（组件接口拿不到时的兜底）。 */
 async function resolveWeiboMidFromTvPage(oid) {
-  if (!config.weiboCookie) return null;
+  if (!platformCookie('weibo')) return null;
   const response = await fetch(`https://weibo.com/tv/show/${oid}`, {
-    headers: { 'User-Agent': BROWSER_UA, Cookie: config.weiboCookie, Referer: 'https://weibo.com/' },
+    headers: { 'User-Agent': BROWSER_UA, Cookie: platformCookie('weibo'), Referer: 'https://weibo.com/' },
+    redirect: 'error',
     signal: AbortSignal.timeout(8000),
   }).catch(() => null);
   if (!response?.ok) return null;
@@ -668,8 +740,9 @@ async function resolveWeiboByOid(oid) {
     {
       userAgent: BROWSER_UA,
       referer: `https://weibo.com${page}`,
-      cookie: config.weiboCookie,
-      xsrf: weiboXsrf(config.weiboCookie),
+      cookie: platformCookie('weibo'),
+      redirect: 'error',
+      xsrf: weiboXsrf(platformCookie('weibo')),
     },
   );
   const info = result.ok ? result.data?.data?.Component_Play_Playinfo : null;
@@ -677,7 +750,7 @@ async function resolveWeiboByOid(oid) {
   const mid = info?.mid ? String(info.mid) : '';
 
   // 组件接口只给了一条流时，尝试用 PC ajax 接口补齐全档清晰度。
-  if (streams.length > 0 && config.weiboCookie && /^\d+$/.test(mid)) {
+  if (streams.length > 0 && platformCookie('weibo') && /^\d+$/.test(mid)) {
     const extra = await resolveWeiboByMidAjax(mid).catch(() => null);
     if (extra?.streams?.length) streams = mergeWeiboStreams(extra.streams, streams);
   }
@@ -686,7 +759,7 @@ async function resolveWeiboByOid(oid) {
   if (/^\d+$/.test(mid)) return resolveWeiboByMid(mid);
   const pageMid = await resolveWeiboMidFromTvPage(oid).catch(() => null);
   if (pageMid) return resolveWeiboByMid(pageMid);
-  return { error: '微博视频组件接口没有返回播放地址（可能需要配置 WEIBO_COOKIE）' };
+  return { error: '微博视频组件接口没有返回播放地址（可能需要在管理页配置微博 Cookie）' };
 }
 
 /** t.cn 落地页（weibo.cn/sinaurl 等）里常见的几种目标地址写法。 */
@@ -712,6 +785,13 @@ function extractWeiboTargetFromHtml(html) {
 async function resolveWeiboShortLink(start) {
   let current = start;
   for (let hop = 0; hop < 5; hop += 1) {
+    const destination = new URL(current);
+    const host = destination.hostname.toLowerCase();
+    if (!['http:', 'https:'].includes(destination.protocol) || (host !== 't.cn' && !isWeiboPageHost(host))) {
+      throw new Error('短链跳转到了非微博地址');
+    }
+    if (parseWeibo(destination)) return destination.href;
+    const cookie = isWeiboPageHost(host) && destination.protocol === 'https:' ? platformCookie('weibo') : '';
     let response;
     try {
       response = await fetch(current, {
@@ -720,7 +800,7 @@ async function resolveWeiboShortLink(start) {
           'User-Agent': WEIBO_MOBILE_UA,
           Accept: 'text/html,application/xhtml+xml,*/*',
           Referer: 'https://t.cn/',
-          ...(config.weiboCookie ? { Cookie: config.weiboCookie } : {}),
+          ...(cookie ? { Cookie: cookie } : {}),
         },
         signal: AbortSignal.timeout(8000),
       });
@@ -728,17 +808,16 @@ async function resolveWeiboShortLink(start) {
       const code = err?.cause?.code || err?.name || '网络错误';
       throw new Error(`访问短链失败（${code}）`);
     }
-    response.body?.cancel?.();
     if (REDIRECT_STATUSES.has(response.status)) {
+      await response.body?.cancel().catch(() => {});
       const location = response.headers.get('location');
       if (!location) throw new Error(`短链返回 ${response.status} 但没有跳转地址`);
       current = new URL(location, current).toString();
       continue;
     }
-    const finalUrl = new URL(current);
-    const host = finalUrl.hostname.toLowerCase();
+    if (!(host === 't.cn' && response.status === 200)) await response.body?.cancel().catch(() => {});
     if (host.includes('passport.weibo.cn') || host.includes('visitor.weibo.com')) {
-      throw new Error('短链被要求微博访客验证（请在 .env 配置有效的 WEIBO_COOKIE 后重启重试）');
+      throw new Error('短链被要求微博访客验证（请在管理页配置有效的微博 Cookie 后重试）');
     }
     if (host === 't.cn' && response.status === 200) {
       const text = await response.text().catch(() => '');
@@ -749,7 +828,7 @@ async function resolveWeiboShortLink(start) {
       }
       throw new Error('短链没有内容或已失效');
     }
-    if (isWeiboPageHost(host)) return finalUrl.toString();
+    if (isWeiboPageHost(host)) return destination.toString();
     throw new Error(`跳转到了非微博地址（${host}）`);
   }
   throw new Error('短链跳转层级过多');
@@ -757,11 +836,15 @@ async function resolveWeiboShortLink(start) {
 
 /** 从微博落地页 HTML 兜底提取视频资源（oid 或 mid），用于链接形态无法直接识别时。 */
 async function extractWeiboResourceFromPage(targetUrl) {
-  const response = await fetch(targetUrl, {
+  const url = new URL(targetUrl);
+  if (!isWeiboPageHost(url.hostname)) return null;
+  const cookie = url.protocol === 'https:' ? platformCookie('weibo') : '';
+  const response = await fetch(url, {
+    redirect: 'error',
     headers: {
       'User-Agent': WEIBO_MOBILE_UA,
       Accept: 'text/html,application/xhtml+xml,*/*',
-      ...(config.weiboCookie ? { Cookie: config.weiboCookie } : {}),
+      ...(cookie ? { Cookie: cookie } : {}),
     },
     signal: AbortSignal.timeout(8000),
   }).catch(() => null);
@@ -792,7 +875,7 @@ router.get('/weibo', async (req, res) => {
     parsed = await extractWeiboResourceFromPage(url.toString()).catch(() => null);
   }
   if (!parsed) throw new HttpError(400, message);
-  const baseKey = `weibo:${parsed.kind}:${parsed.kind === 'oid' ? parsed.oid : parsed.mid}`;
+  const baseKey = `weibo:${platformCookieVersion('weibo')}:${parsed.kind}:${parsed.kind === 'oid' ? parsed.oid : parsed.mid}`;
   let cached = readStreamCache(`${baseKey}:list`);
   if (!cached) {
     const resolved = parsed.kind === 'oid' ? await resolveWeiboByOid(parsed.oid) : await resolveWeiboByMid(parsed.mid);
@@ -839,7 +922,7 @@ function writeCache(id, payload) {
   doubanCache.set(id, { at: Date.now(), payload });
 }
 
-async function fetchJson(url, { referer, cookie, userAgent, xsrf } = {}) {
+async function fetchJson(url, { referer, cookie, userAgent, xsrf, redirect } = {}) {
   try {
     const response = await fetch(url, {
       headers: {
@@ -849,6 +932,7 @@ async function fetchJson(url, { referer, cookie, userAgent, xsrf } = {}) {
         ...(cookie ? { Cookie: cookie } : {}),
         ...(xsrf ? { 'X-XSRF-TOKEN': xsrf } : {}),
       },
+      redirect,
       signal: AbortSignal.timeout(8000),
     });
     if (!response.ok) return { ok: false, status: response.status, data: null };
@@ -913,7 +997,8 @@ function mapDoubanDetail(detail) {
   const genres = arr(detail.genres);
   if (genres.length) fields.genres = genres.slice(0, 20).join('、');
   if (detail.intro) fields.overview = String(detail.intro).trim();
-  const poster = detail.pic?.large || detail.pic?.normal || detail.cover_url || detail.cover?.large;
+  const poster = detail.pic?.large || detail.pic?.normal || detail.cover_url
+    || detail.cover?.image?.normal?.url || detail.cover?.image?.large?.url || detail.cover?.large;
   if (typeof poster === 'string' && /^https?:\/\//.test(poster)) fields.posterUrl = poster;
   const kind = doubanKind(detail.subtype || detail.type, genres);
   if (kind) fields.kind = kind;
@@ -962,6 +1047,57 @@ async function loadDouban(id) {
   }
   throw new HttpError(502, '豆瓣接口暂时不可用，请稍后重试');
 }
+
+const POSTER_MAX_BYTES = 4 * 1024 * 1024;
+
+router.get('/douban/poster/:shard/:preset/:file', async (req, res) => {
+  const { shard, preset, file } = req.params;
+  if (!/^[1-9]$/.test(shard) || !/^[sml]_ratio_poster$/.test(preset) || !/^p\d{1,20}\.(?:jpe?g|png|webp)$/.test(file)) {
+    throw new HttpError(400, '无效的豆瓣海报地址');
+  }
+  const target = `https://img${shard}.doubanio.com/view/photo/${preset}/public/${file}`;
+  let response;
+  try {
+    response = await fetch(target, {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Referer: 'https://movie.douban.com/',
+        Accept: 'image/jpeg,image/png,image/webp',
+      },
+      redirect: 'error',
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch {
+    throw new HttpError(502, '无法连接豆瓣海报服务');
+  }
+
+  const contentType = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+  if (!response.ok || !['image/jpeg', 'image/png', 'image/webp'].includes(contentType) || !response.body) {
+    await response.body?.cancel().catch(() => {});
+    throw new HttpError(response.status === 404 ? 404 : 502, '豆瓣海报暂时无法加载');
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    if (Number(response.headers.get('content-length')) > POSTER_MAX_BYTES) throw new HttpError(413, '豆瓣海报超过大小限制');
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > POSTER_MAX_BYTES) throw new HttpError(413, '豆瓣海报超过大小限制');
+      chunks.push(value);
+    }
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(502, '豆瓣海报下载中断');
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Cache-Control', 'private, max-age=86400');
+  res.send(Buffer.concat(chunks, size));
+});
 
 router.get('/douban', async (req, res) => {
   const id = doubanId(req.query.url);

@@ -1,3 +1,6 @@
+import { platformCookieVersion } from '../platform-cookies.js';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import express from 'express';
 import { HttpError } from '../auth.js';
 import { signStreamUrl, getStreamTicket, safeHostOf, streamProvider, streamUpstreamContext, streamUrlAllowed, verifyStreamToken } from '../stream.js';
@@ -68,7 +71,7 @@ router.get('/stream', async (req, res) => {
 
   const upstreamContext = streamUpstreamContext(target, { fallbackProvider: tokenData.provider });
   const ticket = getStreamTicket(tokenData.tid);
-  if (tokenData.tid && !ticket) throw new HttpError(403, '播放凭据已过期，请重新打开播放页');
+  if (tokenData.tid && (!ticket || (tokenData.provider === 'quark' && ticket.cookieVersion !== platformCookieVersion('quark')))) throw new HttpError(403, '播放凭据已过期，请重新打开播放页');
   // 凭据只允许发回给签发它的平台；重定向到其他平台时剥离 Cookie/Origin。
   const credentialProvider = tokenData.provider || upstreamContext.provider;
   const buildHeaders = (currentTarget) => {
@@ -86,7 +89,7 @@ router.get('/stream', async (req, res) => {
     const origin = sameProvider ? ticket?.origin || context.origin : context.origin;
     if (referer) headers.Referer = referer;
     if (origin) headers.Origin = origin;
-    const cookie = sameProvider ? ticket?.cookie || context.cookie : context.cookie;
+    const cookie = sameProvider && new URL(currentTarget).protocol === 'https:' ? ticket?.cookie || context.cookie : '';
     if (cookie) headers.Cookie = cookie;
     if (req.headers.range) headers.Range = req.headers.range;
     if (req.headers['if-range']) headers['If-Range'] = req.headers['if-range'];
@@ -175,18 +178,25 @@ router.get('/stream', async (req, res) => {
       if (value) res.setHeader(name, value);
     }
     res.setHeader('Content-Type', contentType || 'application/octet-stream');
-    res.write(Buffer.from(first.value));
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done || res.writableEnded) break;
-      res.write(Buffer.from(value));
+    if (req.headers.range && upstream.status === 200 && ['quark', 'uc'].includes(tokenData.provider)) {
+      console.warn(`[proxy] ${tokenData.provider} 上游忽略 Range（HTTP 200）：${safeHostOf(currentTarget)} content-length=${upstream.headers.get('content-length') || '-'}`);
     }
+    async function* mediaChunks() {
+      yield first.value;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        yield value;
+      }
+    }
+    await pipeline(Readable.from(mediaChunks(), { objectMode: false }), res);
   } catch (error) {
     // 客户端中断或上游断开：直接结束响应即可；签名失败等错误在响应前原样抛出。
     if (error instanceof HttpError && !res.headersSent) throw error;
-    if (!res.writableEnded) res.end();
+    if (!res.writableEnded && !res.destroyed) res.end();
+  } finally {
+    await reader.cancel().catch(() => {});
   }
-  res.end();
 });
 
 export default router;

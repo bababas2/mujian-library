@@ -4,11 +4,12 @@ import path from 'node:path';
 import { db, nowIso, logActivity } from '../db.js';
 import {
   HttpError, requireAuth, requireAdmin, cleanText, enumValue, idParam,
-  ensureEpisode, ensureVersion, resolveGroupId,
+  ensureEpisode, ensureVersion, resolveGroupId, requiredText,
 } from '../auth.js';
 import { mapSubtitle, subtitleSelect } from '../serializers.js';
 import { config } from '../config.js';
-import { saveSubtitleFile, subtitlePath, removeSubtitleFiles, toWebVtt } from '../files.js';
+import { saveSubtitleFile, subtitlePath, removeSubtitleFiles, toWebVtt, subtitleExtension } from '../files.js';
+import { listQuarkSubtitles, downloadQuarkSubtitle } from './netdisk.js';
 
 const router = express.Router();
 const upload = multer({
@@ -56,13 +57,35 @@ router.get('/', (req, res) => {
 router.post('/episodes/:episodeId', upload.single('file'), (req, res) => {
   const episodeId = idParam(req.params.episodeId, '分集');
   ensureEpisode(episodeId);
-  const body = req.body;
+  createSubtitle(req, res, episodeId, req.body, req.file);
+});
+
+router.post('/quark/scan', async (req, res) => {
+  const { url, passcode } = req.body || {};
+  res.json(await listQuarkSubtitles(url, cleanText(passcode, 100)));
+});
+
+router.post('/episodes/:episodeId/quark', async (req, res) => {
+  const episodeId = idParam(req.params.episodeId, '分集');
+  ensureEpisode(episodeId);
+  const { url, passcode, fid } = req.body || {};
+  const { name, buffer } = await downloadQuarkSubtitle(url, cleanText(passcode, 100), requiredText(fid, '字幕文件', 128));
+  const { format } = subtitleExtension(name);
+  const text = toWebVtt(buffer, format);
+  if (!/^\s*(?:\d{1,}:)?\d{2}:\d{2}\.\d{3}\s+-->\s+(?:\d{1,}:)?\d{2}:\d{2}\.\d{3}/m.test(text)) {
+    throw new HttpError(422, '下载的文件没有有效的字幕时间轴');
+  }
+  ensureEpisode(episodeId);
+  createSubtitle(req, res, episodeId, { language: 'other' }, { buffer, originalname: name, mimetype: 'text/plain' });
+});
+
+function createSubtitle(req, res, episodeId, body, file) {
   const isEmbedded = body.isEmbedded === 'true' || body.isEmbedded === true;
-  if (!isEmbedded && !req.file) throw new HttpError(400, '请选择要上传的字幕文件');
+  if (!isEmbedded && !file) throw new HttpError(400, '请选择要上传的字幕文件');
   let saved = null;
-  if (req.file) {
+  if (file) {
     try {
-      saved = saveSubtitleFile(req.file.buffer, req.file.originalname);
+      saved = saveSubtitleFile(file.buffer, file.originalname);
     } catch (error) {
       if (error instanceof HttpError) throw error;
       throw new HttpError(400, '字幕文件保存失败，请检查文件名和格式');
@@ -70,7 +93,7 @@ router.post('/episodes/:episodeId', upload.single('file'), (req, res) => {
   }
   try {
     const format = saved?.format || enumValue(body.format, formats, 'srt', '字幕格式');
-    const fileName = cleanText(body.fileName, 255) || req.file?.originalname || '内嵌字幕';
+    const fileName = cleanText(body.fileName, 255) || file?.originalname || '内嵌字幕';
     const language = enumValue(body.language, languages, 'zh-CN', '字幕语言');
     const variant = enumValue(body.variant, variants, 'unknown', '简繁类型');
     const versionId = ensureVersion(body.versionId, episodeId);
@@ -87,7 +110,7 @@ router.post('/episodes/:episodeId', upload.single('file'), (req, res) => {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       episodeId, versionId, groupId, language, variant, format, isEmbedded ? 1 : 0,
-      fileName, saved?.storedName || null, req.file?.mimetype || '', saved?.size || 0,
+      fileName, saved?.storedName || null, file?.mimetype || '', saved?.size || 0,
       cleanText(body.note, 4000), isDefault ? 1 : 0, req.user.id, timestamp, timestamp,
     );
     db.prepare('UPDATE titles SET updated_at = ? WHERE id = (SELECT title_id FROM episodes WHERE id = ?)').run(timestamp, episodeId);
@@ -98,7 +121,7 @@ router.post('/episodes/:episodeId', upload.single('file'), (req, res) => {
     if (saved?.storedName) removeSubtitleFiles([saved.storedName]);
     throw error;
   }
-});
+}
 
 router.patch('/:id', (req, res) => {
   const subtitleId = idParam(req.params.id, '字幕');

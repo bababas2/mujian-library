@@ -10,3 +10,6 @@ data/subtitles/*
 .DS_Store
 playwright-report/
 test-results/
+data/.bilibili-session*
+data/.quark-session*
+data/.weibo-session*

@@ -11,6 +11,51 @@ import Modal from '../components/Modal.jsx';
 import ConfirmDialog from '../components/ConfirmDialog.jsx';
 import { formatDate, formatRelative } from '../lib/format.js';
 
+function PlatformCookieForm({ provider, label, hint, status, saved, refreshStatus }) {
+  const { toast } = useToast();
+  const [input, setInput] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  async function update(remove = false) {
+    setSaving(true);
+    setError('');
+    try {
+      await api(`/lookup/${provider}-cookie`, remove
+        ? { method: 'DELETE' }
+        : { method: 'PUT', body: { cookie: input } });
+      setInput('');
+      toast(remove ? `已移除网页保存的${label} Cookie` : `${label} Cookie 已保存`);
+      await refreshStatus();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form className="form-grid" onSubmit={(event) => { event.preventDefault(); update(); }}>
+      <Field label={`${label} Cookie`} hint={hint}>
+        <input type="password" name={`${provider}-session`} value={input} autoComplete="off"
+          spellCheck={false} maxLength={8192} disabled={saving} onChange={(event) => setInput(event.target.value)} />
+      </Field>
+      <p className="form-hint" role="status">{status}</p>
+      <FormError>{error}</FormError>
+      <div className="button-row">
+        <button type="submit" className="button button-primary" disabled={saving || !input.trim()}>
+          {saving ? '处理中…' : `保存${label} Cookie`}
+        </button>
+        {saved && (
+          <button type="button" className="button button-secondary" disabled={saving} onClick={() => update(true)}>
+            移除网页保存的{label} Cookie
+          </button>
+        )}
+      </div>
+    </form>
+  );
+}
+
 export default function AdminPage() {
   const { user: currentUser } = useAuth();
   const { toast } = useToast();
@@ -32,7 +77,6 @@ export default function AdminPage() {
   const [parserSaving, setParserSaving] = useState(false);
   const [parserDelete, setParserDelete] = useState(null);
   const [cookieStatus, setCookieStatus] = useState({ bilibiliCookie: false });
-
   const load = useCallback(async () => {
     try {
       const [userData, inviteData, activityData, parserData, statusData] = await Promise.all([
@@ -47,6 +91,10 @@ export default function AdminPage() {
   }, [toast]);
 
   useEffect(() => { load(); }, [load]);
+
+  async function refreshCookieStatus() {
+    setCookieStatus(await api('/lookup/status'));
+  }
 
   async function createInvite(event) {
     event.preventDefault();
@@ -185,15 +233,24 @@ export default function AdminPage() {
           </div>
         )}
         <p className="form-hint">第三方解析服务会看到来源链接与访问者 IP，请优先使用 https 接口；解析结果只在播放时实时使用，不会保存到数据库。</p>
-        <p className="form-hint">B 站 Cookie：{cookieStatus.bilibiliCookie
-          ? (cookieStatus.bilibiliLogin === true
-            ? '已配置，登录态有效（可播放 1080P 及以上 DASH 分片流）'
-            : cookieStatus.bilibiliLogin === false
-              ? '已配置，但登录态未生效：清晰度会被限制在 720P。请重新登录 bilibili.com 后复制整段 Cookie（必须包含 SESSDATA），更新 .env 的 BILIBILI_COOKIE 并重启服务'
-              : '已配置（登录态暂时无法检测，稍后刷新本页再看）')
-          : '未配置（B 站只能使用官方内嵌播放器，清晰度受限）'}。在本机 .env 设置 BILIBILI_COOKIE 后重启服务生效。</p>
-        <p className="form-hint">微博 Cookie：{cookieStatus.weiboCookie ? '已配置（公开接口失败时自动带上 Cookie 重试）' : '未配置（仅使用微博公开接口，部分视频可能解析失败）'}。在本机 .env 设置 WEIBO_COOKIE 后重启服务生效。</p>
-        <p className="form-hint">夸克 Cookie：{cookieStatus.quarkCookie ? '已配置（夸克分享可在站内播放转码流/原画，可切换清晰度）' : '未配置（可以列出分享中的视频文件，但无法取播放地址）'}。登录 pan.quark.cn 后复制整段 Cookie，在本机 .env 设置 QUARK_COOKIE。</p>
+        <PlatformCookieForm provider="bilibili" label="B 站" saved={cookieStatus.bilibiliCookieSaved}
+          hint="粘贴 SESSDATA 的值，或包含它的整段 Cookie。保存后立即生效。"
+          status={cookieStatus.bilibiliCookie
+            ? (cookieStatus.bilibiliLogin === true
+              ? '已配置，测试视频返回 1080P 或更高档位'
+              : cookieStatus.bilibiliLogin === false
+                ? '已配置，测试视频未返回高清档位，请检查 B 站登录状态'
+                : '已配置，暂时无法向 B 站验证高清档位')
+            : '未配置，B 站使用官方内嵌播放器'}
+          refreshStatus={refreshCookieStatus} />
+        <PlatformCookieForm provider="quark" label="夸克网盘" saved={cookieStatus.quarkCookieSaved}
+          hint="登录 pan.quark.cn 后，粘贴请求头里的完整 Cookie。保存后重新打开播放页。"
+          status={cookieStatus.quarkCookie ? '已配置，取播放地址时会使用此登录会话' : '未配置，夸克分享仅可列出文件'}
+          refreshStatus={refreshCookieStatus} />
+        <PlatformCookieForm provider="weibo" label="微博" saved={cookieStatus.weiboCookieSaved}
+          hint="登录 weibo.com 后，粘贴请求头里的完整 Cookie，保留其中的 XSRF-TOKEN。"
+          status={cookieStatus.weiboCookie ? '已配置，解析时会使用此登录会话' : '未配置，解析仅使用公开接口'}
+          refreshStatus={refreshCookieStatus} />
         <p className="form-hint">UC Cookie：{cookieStatus.ucCookie ? '已配置（UC 分享可在站内播放）' : '未配置（UC 分享只能列文件，无法取播放地址）'}。登录 drive.uc.cn 后复制整段 Cookie，在本机 .env 设置 UC_COOKIE；修改后需重启服务。</p>
       </section>
 

@@ -82,12 +82,16 @@ export function mapVersion(row) {
   };
 }
 
+export function sourcePlatformForUrl(url, platform) {
+  return /^https?:\/\/t\.cn\/[a-z0-9]+(?:\/)?(?:[?#]|$)/i.test(url) ? 'weibo' : platform;
+}
+
 export function mapSource(row) {
   return {
     id: Number(row.id),
     episodeId: Number(row.episode_id),
     versionId: row.version_id ? Number(row.version_id) : null,
-    platform: row.platform,
+    platform: sourcePlatformForUrl(row.url, row.platform),
     url: row.url,
     extractCode: row.extract_code,
     archivePassword: row.archive_password,

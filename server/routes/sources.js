@@ -4,7 +4,7 @@ import {
   HttpError, requireAuth, requireAdmin, cleanText, optionalUrl, enumValue,
   idParam, ensureEpisode, ensureVersion, resolveGroupId,
 } from '../auth.js';
-import { mapSource, sourceSelect } from '../serializers.js';
+import { mapSource, sourceSelect, sourcePlatformForUrl } from '../serializers.js';
 
 const router = express.Router();
 const platforms = ['weibo', 'bilibili', 'netdisk', 'direct', 'other'];
@@ -31,7 +31,7 @@ function sourcePayload(body, episodeId, existing = null) {
     versionId: body.versionId === undefined
       ? existing?.version_id || null
       : ensureVersion(body.versionId, episodeId),
-    platform,
+    platform: sourcePlatformForUrl(url, platform),
     url,
     extractCode: body.extractCode === undefined ? existing?.extract_code || '' : cleanText(body.extractCode, 120),
     archivePassword: body.archivePassword === undefined ? existing?.archive_password || '' : cleanText(body.archivePassword, 120),
