@@ -14,12 +14,12 @@ import { listQuarkSubtitles, downloadQuarkSubtitle } from './netdisk.js';
 const router = express.Router();
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: config.maxSubtitleSize, files: 1 },
+  limits: { fileSize: config.maxSupSubtitleSize, files: 1 },
 });
 
 const languages = ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'other'];
 const variants = ['simplified', 'traditional', 'unknown'];
-const formats = ['srt', 'vtt', 'ass', 'ssa', 'sub'];
+const formats = ['srt', 'vtt', 'sup', 'ass', 'ssa', 'sub'];
 
 router.get('/', (req, res) => {
   const conditions = [];
@@ -71,12 +71,14 @@ router.post('/episodes/:episodeId/quark', async (req, res) => {
   const { url, passcode, fid } = req.body || {};
   const { name, buffer } = await downloadQuarkSubtitle(url, cleanText(passcode, 100), requiredText(fid, '字幕文件', 128));
   const { format } = subtitleExtension(name);
-  const text = toWebVtt(buffer, format);
-  if (!/^\s*(?:\d{1,}:)?\d{2}:\d{2}\.\d{3}\s+-->\s+(?:\d{1,}:)?\d{2}:\d{2}\.\d{3}/m.test(text)) {
-    throw new HttpError(422, '下载的文件没有有效的字幕时间轴');
+  if (format !== 'sup') {
+    const text = toWebVtt(buffer, format);
+    if (!/^\s*(?:\d{1,}:)?\d{2}:\d{2}\.\d{3}\s+-->\s+(?:\d{1,}:)?\d{2}:\d{2}\.\d{3}/m.test(text)) {
+      throw new HttpError(422, '下载的文件没有有效的字幕时间轴');
+    }
   }
   ensureEpisode(episodeId);
-  createSubtitle(req, res, episodeId, { language: 'other' }, { buffer, originalname: name, mimetype: 'text/plain' });
+  createSubtitle(req, res, episodeId, { language: 'other' }, { buffer, originalname: name, mimetype: format === 'sup' ? 'application/octet-stream' : 'text/plain' });
 });
 
 function createSubtitle(req, res, episodeId, body, file) {

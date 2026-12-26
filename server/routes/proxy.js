@@ -3,7 +3,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import express from 'express';
 import { HttpError } from '../auth.js';
-import { signStreamUrl, getStreamTicket, safeHostOf, streamProvider, streamUpstreamContext, streamUrlAllowed, verifyStreamToken } from '../stream.js';
+import { NETDISK_STREAM_TTL_MS, signStreamUrl, getStreamTicket, safeHostOf, streamProvider, streamUpstreamContext, streamUrlAllowed, verifyStreamToken } from '../stream.js';
 
 const router = express.Router();
 
@@ -12,6 +12,25 @@ const FORWARD_HEADERS = ['content-type', 'content-length', 'content-range', 'acc
 const PLAYLIST_SNIFF = /^\uFEFF?\s*#EXTM3U/;
 const PLAYLIST_MAX_BYTES = 8 * 1024 * 1024;
 const CHILD_TOKEN_TTL_MS = 25 * 60 * 1000;
+const NETDISK_READ_IDLE_MS = 20000;
+
+function matchesMediaRange(requested, response) {
+  const request = /^bytes=(\d*)-(\d*)$/i.exec(requested || '');
+  if (!request || (!request[1] && !request[2])) return true;
+  const [, from, to] = request;
+  if (response.status === 200) return from === '0' && to === '';
+  const range = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(response.headers.get('content-range') || '');
+  if (response.status !== 206 || !range) return false;
+  const start = Number(range[1]);
+  const end = Number(range[2]);
+  const total = range[3] === '*' ? null : Number(range[3]);
+  const length = response.headers.get('content-length');
+  if (![start, end].every(Number.isSafeInteger) || end < start
+    || (total !== null && (!Number.isSafeInteger(total) || end >= total))
+    || (length !== null && Number(length) !== end - start + 1)) return false;
+  if (!from) return total !== null && end === total - 1 && start === Math.max(0, total - Number(to));
+  return start === Number(from) && (!to || end <= Number(to));
+}
 
 /**
  * 把 m3u8 播放列表里的分片 / 变体 / 密钥地址重新签名成本站代理地址。
@@ -19,6 +38,7 @@ const CHILD_TOKEN_TTL_MS = 25 * 60 * 1000;
  * 因此必须让所有子请求都经过 /api/proxy/stream，由服务端补齐请求头。
  */
 export async function rewritePlaylistToProxy(text, baseUrl, tokenData) {
+  const hostChecks = new Map();
   const signChild = async (raw) => {
     const value = String(raw || '').trim();
     if (!value || value.startsWith('#')) return value;
@@ -29,9 +49,16 @@ export async function rewritePlaylistToProxy(text, baseUrl, tokenData) {
       return value;
     }
     const target = child.toString();
-    if (!(await streamUrlAllowed(target, { provider: tokenData.provider }))) throw new HttpError(403, '视频分片地址指向了不允许代理的域名');
+    const deny = () => new HttpError(403, '播放清单中存在无法通过代理安全校验的地址', { code: 'manifest-host-denied' });
+    if (child.username || child.password || !['https:', 'http:'].includes(child.protocol)) throw deny();
+
+    // 清单常含数百条同域分片。每个域名只检查一次，分片真正请求时仍会再次校验。
+    if (!hostChecks.has(child.origin)) {
+      hostChecks.set(child.origin, streamUrlAllowed(target, { provider: tokenData.provider }));
+    }
+    if (!(await hostChecks.get(child.origin))) throw deny();
     const token = signStreamUrl(target, {
-      ttlMs: CHILD_TOKEN_TTL_MS,
+      ttlMs: ['quark', 'uc'].includes(tokenData.provider) ? NETDISK_STREAM_TTL_MS : CHILD_TOKEN_TTL_MS,
       ...(tokenData.provider ? { provider: tokenData.provider } : {}),
       ...(tokenData.tid ? { ticketId: tokenData.tid } : {}),
     });
@@ -62,16 +89,16 @@ export async function rewritePlaylistToProxy(text, baseUrl, tokenData) {
  */
 router.get('/stream', async (req, res) => {
   const tokenData = verifyStreamToken(req.query.token);
-  if (!tokenData) throw new HttpError(403, '播放地址已过期，请重新打开播放页');
+  if (!tokenData) throw new HttpError(403, '站内播放地址已过期，请重新解析', { code: 'stream-token-expired' });
   const target = tokenData.url;
   if (!(await streamUrlAllowed(target, { provider: tokenData.provider }))) {
     console.error(`[proxy] 拒绝代理：${safeHostOf(target) || target.slice(0, 60)}`);
-    throw new HttpError(403, '不允许代理该地址');
+    throw new HttpError(403, '播放地址无法通过代理安全校验', { code: 'stream-host-denied' });
   }
 
   const upstreamContext = streamUpstreamContext(target, { fallbackProvider: tokenData.provider });
   const ticket = getStreamTicket(tokenData.tid);
-  if (tokenData.tid && (!ticket || (tokenData.provider === 'quark' && ticket.cookieVersion !== platformCookieVersion('quark')))) throw new HttpError(403, '播放凭据已过期，请重新打开播放页');
+  if (tokenData.tid && (!ticket || (tokenData.provider === 'quark' && ticket.cookieVersion !== platformCookieVersion('quark')))) throw new HttpError(403, '站内播放凭据已失效，请重新解析', { code: 'stream-ticket-expired' });
   // 凭据只允许发回给签发它的平台；重定向到其他平台时剥离 Cookie/Origin。
   const credentialProvider = tokenData.provider || upstreamContext.provider;
   const buildHeaders = (currentTarget) => {
@@ -98,21 +125,40 @@ router.get('/stream', async (req, res) => {
 
   let upstream;
   let currentTarget = target;
+  const isNetdisk = ['quark', 'uc'].includes(tokenData.provider);
+  const requestedRange = /^bytes=\d*-\d*$/.test(req.headers.range || '') ? req.headers.range : '-';
+  let upstreamController;
+  const cancelUpstream = () => upstreamController?.abort();
+  res.once('close', cancelUpstream);
   try {
     // 手动跟随重定向，每一跳都重新校验域名白名单，避免重定向成为 SSRF 跳板。
     for (let hop = 0; hop <= 4; hop += 1) {
       // 超时只约束“建立连接并拿到响应头”，不能覆盖整个响应体：
       // 否则视频播到 20 秒时上游连接会被强制中断，表现为画面卡住不动。
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 20000);
-      try {
-        upstream = await fetch(currentTarget, {
-          headers: buildHeaders(currentTarget),
-          redirect: 'manual',
-          signal: controller.signal,
-        });
-      } finally {
-        clearTimeout(timer);
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const controller = new AbortController();
+        upstreamController = controller;
+        if (res.destroyed) return;
+        const timer = setTimeout(() => controller.abort(), 20000);
+        try {
+          upstream = await fetch(currentTarget, {
+            headers: buildHeaders(currentTarget),
+            redirect: 'manual',
+            signal: controller.signal,
+          });
+        } catch (error) {
+          if (res.destroyed) return;
+          if (!isNetdisk || attempt) throw error;
+          continue;
+        } finally {
+          clearTimeout(timer);
+        }
+        // 网盘 CDN 偶发拒绝某个 Range；只在尚未向客户端传数据时重试一次。
+        if (attempt || !isNetdisk
+          || ![502, 503, 504].includes(upstream.status) || res.destroyed) break;
+        upstream.body?.cancel?.().catch(() => {});
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        if (res.destroyed) return;
       }
       if ([301, 302, 303, 307, 308].includes(upstream.status)) {
         const location = upstream.headers.get('location');
@@ -121,7 +167,7 @@ router.get('/stream', async (req, res) => {
         currentTarget = new URL(location, currentTarget).toString();
         if (!(await streamUrlAllowed(currentTarget, { provider: tokenData.provider }))) {
           console.error(`[proxy] 重定向到不允许的域名：${safeHostOf(currentTarget)}`);
-          throw new HttpError(403, '视频源跳转到了不允许的域名');
+          throw new HttpError(403, '视频源跳转到了无法通过代理安全校验的地址', { code: 'stream-host-denied' });
         }
         continue;
       }
@@ -130,21 +176,41 @@ router.get('/stream', async (req, res) => {
   } catch (error) {
     if (error instanceof HttpError) throw error;
     console.error(`[proxy] 连接上游失败：${safeHostOf(currentTarget) || currentTarget.slice(0, 60)}（${String(error).slice(0, 80)}）`);
-    throw new HttpError(502, '视频源连接失败');
+    throw new HttpError(502, '视频源连接失败', { code: 'upstream-connect' });
   }
   if (!upstream.ok && upstream.status !== 206) {
     upstream.body?.cancel?.();
-    console.error(`[proxy] 上游返回 ${upstream.status}：${safeHostOf(currentTarget) || ''}`);
-    throw new HttpError(502, `视频源返回 ${upstream.status}`);
+    console.error(`[proxy] 上游返回 ${upstream.status}：${safeHostOf(currentTarget)} range=${requestedRange}`);
+    throw new HttpError(502, `视频源返回 ${upstream.status}`, { code: 'upstream-status', status: upstream.status });
   }
 
   res.setHeader('Cache-Control', 'no-store');
   if (!upstream.body) return res.end();
 
   const reader = upstream.body.getReader();
-  res.on('close', () => { reader.cancel().catch(() => {}); });
+  let bytesSent = 0;
+  let readTimedOut = false;
+  async function readChunk() {
+    const timer = isNetdisk ? setTimeout(() => {
+      readTimedOut = true;
+      cancelUpstream();
+      reader.cancel().catch(() => {});
+    }, NETDISK_READ_IDLE_MS) : null;
+    try {
+      const chunk = await reader.read();
+      if (!readTimedOut) return chunk;
+    } catch (error) {
+      if (!readTimedOut) throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+    throw new HttpError(504, '网盘源站长时间未返回视频数据', { code: 'upstream-read-timeout' });
+  }
   try {
-    const first = await reader.read();
+    const first = await readChunk();
+    if (first.done && isNetdisk && !res.destroyed) {
+      throw new HttpError(502, '网盘源站返回了空响应', { code: 'upstream-empty' });
+    }
     if (first.done) return res.end();
     const contentType = String(upstream.headers.get('content-type') || '');
     const headText = Buffer.from(first.value.slice(0, 100)).toString('utf8');
@@ -155,7 +221,7 @@ router.get('/stream', async (req, res) => {
       const chunks = [Buffer.from(first.value)];
       let size = chunks[0].length;
       for (;;) {
-        const { done, value } = await reader.read();
+        const { done, value } = await readChunk();
         if (done) break;
         chunks.push(Buffer.from(value));
         size += value.length;
@@ -172,29 +238,41 @@ router.get('/stream', async (req, res) => {
       return res.end(rewritten);
     }
     // 普通媒体流：透传 Range 相关响应头并保持 206 状态，支持拖动进度。
+    if (isNetdisk && !matchesMediaRange(req.headers.range, upstream)) {
+      throw new HttpError(502, '网盘源站返回了不匹配的视频字节区间', { code: 'upstream-range-mismatch' });
+    }
     res.status(upstream.status);
     for (const name of FORWARD_HEADERS) {
       const value = upstream.headers.get(name);
       if (value) res.setHeader(name, value);
     }
     res.setHeader('Content-Type', contentType || 'application/octet-stream');
-    if (req.headers.range && upstream.status === 200 && ['quark', 'uc'].includes(tokenData.provider)) {
-      console.warn(`[proxy] ${tokenData.provider} 上游忽略 Range（HTTP 200）：${safeHostOf(currentTarget)} content-length=${upstream.headers.get('content-length') || '-'}`);
-    }
     async function* mediaChunks() {
+      const expectedLength = upstream.headers.get('content-length');
+      bytesSent += first.value.byteLength;
       yield first.value;
       for (;;) {
-        const { done, value } = await reader.read();
-        if (done) return;
+        const { done, value } = await readChunk();
+        if (done) break;
+        bytesSent += value.byteLength;
         yield value;
+      }
+      if (isNetdisk && expectedLength !== null && bytesSent !== Number(expectedLength)) {
+        throw new HttpError(502, '网盘源站未发送完整视频数据', { code: 'upstream-incomplete' });
       }
     }
     await pipeline(Readable.from(mediaChunks(), { objectMode: false }), res);
   } catch (error) {
-    // 客户端中断或上游断开：直接结束响应即可；签名失败等错误在响应前原样抛出。
-    if (error instanceof HttpError && !res.headersSent) throw error;
-    if (!res.writableEnded && !res.destroyed) res.end();
+    if (isNetdisk && (readTimedOut || !res.destroyed || !['ERR_STREAM_PREMATURE_CLOSE', 'AbortError'].includes(error.code || error.name))) {
+      console.warn('[proxy] 网盘传输异常', { host: safeHostOf(currentTarget), range: requestedRange, bytesSent, code: error.details?.code || error.code || error.name });
+    }
+    if (!res.headersSent && !res.destroyed) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(502, '视频源读取中断', { code: 'upstream-read-failed' });
+    }
+    if (!res.destroyed) res.destroy();
   } finally {
+    res.off('close', cancelUpstream);
     await reader.cancel().catch(() => {});
   }
 });

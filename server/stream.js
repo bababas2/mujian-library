@@ -10,6 +10,7 @@ const WEIBO_STREAM_SUFFIXES = ['.weibocdn.com', '.miaopai.com', '.sinaimg.cn'];
 const QUARK_STREAM_SUFFIXES = ['.quark.cn'];
 const UC_STREAM_SUFFIXES = ['.uc.cn'];
 const TOKEN_TTL_MS = 30 * 60 * 1000;
+export const NETDISK_STREAM_TTL_MS = 6 * 60 * 60 * 1000;
 const STREAM_TICKET_LIMIT = 500;
 const streamTickets = new Map();
 const NETDISK_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';

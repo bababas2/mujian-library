@@ -5,15 +5,49 @@ import {
   Link2, Pause, Unlink2,
 } from 'lucide-react';
 import { api, downloadFile } from '../lib/api.js';
+import { mediaTypeSupported } from '../lib/media-source.js';
+import { inspectMediaResponse } from '../lib/media-diagnostics.js';
 import { useToast } from '../context/ToastContext.jsx';
 import Spinner from '../components/Spinner.jsx';
 import EmptyState from '../components/EmptyState.jsx';
 import DashPlayer from '../components/DashPlayer.jsx';
 import QuarkSubtitleDialog from '../components/QuarkSubtitleDialog.jsx';
 import SubtitleTrack from '../components/SubtitleTrack.jsx';
+import PlaybackBuffer from '../components/PlaybackBuffer.jsx';
+import PlaybackInfo from '../components/PlaybackInfo.jsx';
+import DesktopPlaybackTools from '../components/DesktopPlaybackTools.jsx';
+import PgsSubtitle from '../components/PgsSubtitle.jsx';
 import { SourceStatusBadge } from '../components/StatusBadge.jsx';
 import { episodeFullLabel, formatSeconds, formatFileSize } from '../lib/format.js';
 import { EMBED_PLATFORMS, PLATFORM_LABELS, buildParserSrc } from '../lib/constants.js';
+
+const PLAYBACK_PROXY_ERRORS = {
+  'stream-token-expired': '站内播放地址已过期',
+  'stream-ticket-expired': '站内播放凭据已失效',
+  'stream-host-denied': '播放地址未通过代理安全校验',
+  'manifest-host-denied': '清单里的分片地址未通过代理安全校验',
+};
+
+function hlsFailure(payload) {
+  const status = payload.response?.code || payload.networkDetails?.status;
+  let details;
+  try {
+    const xhr = payload.networkDetails;
+    if (xhr?.getResponseHeader?.('Content-Type')?.includes('application/json')) {
+      details = JSON.parse(xhr.responseText)?.error?.details;
+    }
+  } catch { /* 网关错误也可能没有 JSON 响应。 */ }
+  const code = details?.code;
+  const upstream = code === 'upstream-status' && Number.isInteger(details.status) ? details.status : null;
+  const stage = payload.details?.startsWith('manifest') ? '网盘播放清单' : '网盘视频';
+  const cause = PLAYBACK_PROXY_ERRORS[code] || (upstream ? `网盘源站返回 HTTP ${upstream}` : '');
+  const detail = [cause || payload.details, status ? `HTTP ${status}` : ''].filter(Boolean).join(' · ');
+  return {
+    reason: detail ? `${stage}加载失败（${detail}）` : `${stage}加载失败`,
+    refreshFirst: (status === 401 || status === 403 || upstream === 401 || upstream === 403)
+      && code !== 'stream-host-denied' && code !== 'manifest-host-denied',
+  };
+}
 
 export default function PlayerPage() {
   const { episodeId } = useParams();
@@ -21,6 +55,7 @@ export default function PlayerPage() {
   const navigate = useNavigate();
   const { toast } = useToast();
   const videoRef = useRef(null);
+  const videoShellRef = useRef(null);
   const lastSaved = useRef(0);
   const playbackRef = useRef(null);
   const previousEpisodeId = useRef(episodeId);
@@ -32,6 +67,7 @@ export default function PlayerPage() {
   const [subtitleId, setSubtitleId] = useState('');
   const [subtitleDialog, setSubtitleDialog] = useState(false);
   const [speed, setSpeed] = useState(1);
+  const [theater, setTheater] = useState(false);
   const [saving, setSaving] = useState(false);
   const [playerError, setPlayerError] = useState('');
   const resumedRef = useRef(false);
@@ -43,17 +79,23 @@ export default function PlayerPage() {
   const [embedError, setEmbedError] = useState('');
   const [manualMinutes, setManualMinutes] = useState('');
   const [stream, setStream] = useState(null);
+  const [hlsAudio, setHlsAudio] = useState(null);
   const [qualityKey, setQualityKey] = useState(null);
+  const [netdiskFixedQuality, setNetdiskFixedQuality] = useState(null);
   const [dashFailure, setDashFailure] = useState('');
   const [bilibiliMode, setBilibiliMode] = useState(() => localStorage.getItem('screening.bilibiliMode') || 'auto');
   const [netdiskMode, setNetdiskMode] = useState('transcode');
   const [embedNote, setEmbedNote] = useState('');
   const seekOnLoadRef = useRef(0);
-  const hlsRef = useRef(null);
+  const netdiskRecoveryRef = useRef({ attempts: 0, tried: new Set() });
+  const resumeNetdiskPlaybackRef = useRef(false);
+  const [netdiskRecoveryNote, setNetdiskRecoveryNote] = useState('');
   const [netdisk, setNetdisk] = useState(null);
   const [netdiskFid, setNetdiskFid] = useState('');
   const [netdiskQueryFid, setNetdiskQueryFid] = useState('');
   const [netdiskLoading, setNetdiskLoading] = useState(false);
+  const [netdiskAttempt, setNetdiskAttempt] = useState(0);
+  const refreshNetdiskRef = useRef('');
   const [netdiskProgress, setNetdiskProgress] = useState([]);
 
   const rememberPosition = useCallback(() => {
@@ -101,8 +143,8 @@ export default function PlayerPage() {
       }
       setNetdiskProgress(result.netdiskProgress || []);
       const defaultSubtitle = result.subtitles.find((sub) => sub.id === result.episode.progress.lastSubtitleId)
-        || result.subtitles.find((sub) => sub.isDefault && sub.hasFile && ['srt', 'vtt'].includes(sub.format))
-        || result.subtitles.find((sub) => sub.hasFile && ['srt', 'vtt'].includes(sub.format));
+        || result.subtitles.find((sub) => sub.isDefault && sub.hasFile && ['srt', 'vtt', 'sup'].includes(sub.format))
+        || result.subtitles.find((sub) => sub.hasFile && ['srt', 'vtt', 'sup'].includes(sub.format));
       setSubtitleId(defaultSubtitle ? String(defaultSubtitle.id) : '');
     } catch (err) { setError(err.message); } finally { setLoading(false); }
   }, [episodeId, searchParams]);
@@ -154,7 +196,7 @@ export default function PlayerPage() {
   const source = data?.sources.find((item) => String(item.id) === String(sourceId));
   const isNetdiskSource = source?.platform === 'netdisk'
     || /^https:\/\/(pan\.quark\.cn|drive\.uc\.cn)\//i.test(source?.url || '');
-  const playableSubtitles = data?.subtitles.filter((item) => item.hasFile && ['srt', 'vtt'].includes(item.format)) || [];
+  const playableSubtitles = data?.subtitles.filter((item) => item.hasFile && ['srt', 'vtt', 'sup'].includes(item.format)) || [];
   const subtitle = data?.subtitles.find((item) => String(item.id) === String(subtitleId));
 
   useEffect(() => {
@@ -228,10 +270,12 @@ export default function PlayerPage() {
     setEmbedNote('');
     setStream(null);
     setQualityKey(null);
+    setNetdiskFixedQuality(null);
     setDashFailure('');
     setManualMinutes('');
     setNetdisk(null);
     setNetdiskLoading(false);
+    resetNetdiskRecovery();
     // 注意：不要在这里清空 netdiskQueryFid。
     // 首次加载恢复上次选择的文件时，sourceId 也会变化，清空会覆盖恢复值。
   }, [sourceId]);
@@ -242,15 +286,20 @@ export default function PlayerPage() {
     async function prepare() {
       if (isNetdiskSource) {
         setNetdiskLoading(true);
+        const refreshMode = refreshNetdiskRef.current;
+        const refresh = refreshMode ? `&refresh=${refreshMode}` : '';
+        refreshNetdiskRef.current = '';
+        const previousFailure = refreshMode === 'stream' ? netdiskRecoveryRef.current.reason : '';
         try {
           const fidQuery = netdiskQueryFid ? `&fid=${encodeURIComponent(netdiskQueryFid)}` : '';
           const pwdQuery = source.extractCode ? `&pwd=${encodeURIComponent(source.extractCode)}` : '';
           const qualityQuery = netdiskMode === 'download'
             ? '&quality=download'
             : (qualityKey ? `&quality=${encodeURIComponent(qualityKey)}` : '');
-          const result = await api(`/lookup/netdisk?url=${encodeURIComponent(source.url)}${fidQuery}${pwdQuery}${qualityQuery}`);
+          const result = await api(`/lookup/netdisk?url=${encodeURIComponent(source.url)}${fidQuery}${pwdQuery}${qualityQuery}${refresh}`);
           if (cancelled) return;
           setNetdisk(result);
+          setEmbedError('');
           setNetdiskFid(result.selectedFid || '');
           if (result.streamUrl) {
             setStream({
@@ -258,6 +307,7 @@ export default function PlayerPage() {
               qualities: result.qualities || [],
               currentKey: result.currentKey || 'original',
               hls: result.hls === true,
+              mediaInfo: result.mediaInfo,
               durationSeconds: null,
             });
             setEmbed(null);
@@ -265,13 +315,17 @@ export default function PlayerPage() {
             setPlayerError('');
           } else {
             setStream(null);
-            setEmbedNote(result.playError || '暂时无法获取网盘播放地址');
+            const reason = result.playError || '暂时无法获取网盘播放地址';
+            setEmbedNote(result.downloadUrl ? result.playNotice : previousFailure ? `${previousFailure}；重新取链失败：${reason}` : reason);
           }
         } catch (err) {
           if (!cancelled) {
             setNetdisk(null);
             setStream(null);
-            setEmbedError(err.message);
+            const reason = err.status === 502 && err.message === '请求失败（502）'
+              ? '服务网关返回 HTTP 502，请稍后重试'
+              : err.message;
+            setEmbedError(previousFailure ? `${previousFailure}；重新取链失败：${reason}` : reason);
           }
         } finally {
           if (!cancelled) setNetdiskLoading(false);
@@ -305,10 +359,12 @@ export default function PlayerPage() {
               audioUrl: result.audioUrl,
               videoCodecs: result.videoCodecs,
               audioCodecs: result.audioCodecs,
+              hdr: result.hdr === true,
               qualities: result.qualities || [],
               currentKey: result.currentKey,
               durationSeconds: result.durationSeconds,
               videoTitle: result.videoTitle,
+              qualityNotice: result.qualityNotice || '',
               posterUrl: result.posterUrl,
               embedUrl: result.embedUrl,
               canonicalUrl: result.canonicalUrl,
@@ -360,51 +416,242 @@ export default function PlayerPage() {
     }
     prepare();
     return () => { cancelled = true; };
-  }, [source, parsers, parserId, qualityKey, bilibiliMode, netdiskMode, netdiskQueryFid, isNetdiskSource]);
+  }, [source, parsers, parserId, qualityKey, bilibiliMode, netdiskMode, netdiskQueryFid, netdiskAttempt, isNetdiskSource]);
 
-  // 网盘转码流是 HLS（m3u8/fmp4）：除 Safari 外的浏览器需要 hls.js 接管，普通 mp4 走原生 src。
+  const reloadNetdisk = useCallback((refreshMode) => {
+    const video = videoRef.current;
+    if (video?.currentTime > 0) seekOnLoadRef.current = video.currentTime;
+    resumedRef.current = false;
+    lastSaved.current = 0;
+    setPlayerError('');
+    setEmbedError('');
+    setEmbedNote('');
+    setStream(null);
+    if (netdiskFid) setNetdiskQueryFid(netdiskFid);
+    refreshNetdiskRef.current = refreshMode;
+    setNetdiskAttempt((attempt) => attempt + 1);
+  }, [netdiskFid]);
+
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !stream?.hls || !stream.src) return undefined;
+    if (!isNetdiskSource || !video || !stream?.src || stream.currentKey === 'download') return undefined;
     let cancelled = false;
-    (async () => {
+    let failed = false;
+    let instance;
+    let watchdog;
+    let playedSinceRecovery = 0;
+    let lastPlaybackTime = video.currentTime;
+    let waitingSince = 0;
+    let waitingEvents = [];
+    let hasPlayed = false;
+    let startupBegan = 0;
+    let startupProgress = 0;
+    let startupCheck = null;
+    const diagnosticController = new AbortController();
+    let diagnosing = false;
+
+    function onProgress() {
+      const elapsed = video.currentTime - lastPlaybackTime;
+      lastPlaybackTime = video.currentTime;
+      if (video.seeking || video.paused || elapsed <= 0 || elapsed > 2) return;
+      playedSinceRecovery += elapsed;
+      hasPlayed = true;
+      if (playedSinceRecovery >= 30) {
+        netdiskRecoveryRef.current = { attempts: 0, tried: new Set() };
+        playedSinceRecovery = 0;
+      }
+    }
+
+    function fail(reason, refreshFirst = false, retainQuality = false) {
+      if (cancelled || failed) return;
+      failed = true;
+      clearTimeout(watchdog);
+      const recovery = netdiskRecoveryRef.current;
+      if (recovery.attempts >= 2) {
+        resumeNetdiskPlaybackRef.current = false;
+        setNetdiskRecoveryNote('');
+        setPlayerError(`${reason}。${netdiskFixedQuality || retainQuality ? '已保留当前画质，重试仍未成功，可重新解析或手动切换画质。' : '自动重试仍未成功，可重新解析或切到下载直链。'}`);
+        return;
+      }
+
+      const keepQuality = retainQuality || (refreshFirst && recovery.attempts === 0);
+      recovery.attempts += 1;
+      recovery.reason = reason;
+      recovery.tried.add(stream.currentKey);
+      const rank = stream.qualities.findIndex((item) => item.key === stream.currentKey);
+      const lower = !netdiskFixedQuality && !keepQuality && stream.qualities.slice(rank + 1)
+        .find((item) => item.key !== 'original' && item.key !== 'download' && !recovery.tried.has(item.key));
+      if (lower) {
+        recovery.tried.add(lower.key);
+        setQualityKey(lower.key);
+      } else {
+        setQualityKey(stream.currentKey);
+      }
+      resumeNetdiskPlaybackRef.current ||= !video.paused;
+      setNetdiskRecoveryNote(lower ? `${reason}，正在尝试 ${lower.label}。` : `${reason}，正在重新获取播放地址。`);
+      reloadNetdisk('stream');
+    }
+
+    function onReady() {
+      clearTimeout(watchdog);
+      clearInterval(startupCheck);
+      setNetdiskRecoveryNote('');
+    }
+
+    function watchProgressiveStartup() {
+      if (stream.hls || video.paused || video.readyState >= 2) return;
+      clearInterval(startupCheck);
+      startupBegan = startupProgress = performance.now();
+      let explainedStartup = false;
+      startupCheck = setInterval(() => {
+        if (video.paused || video.readyState >= 2) return;
+        const now = performance.now();
+        // 元数据解析前 progress 事件可能稀疏，不能把15秒没事件视为断流。
+        const idleLimit = video.readyState === 0 ? 90000 : 30000;
+        if (!explainedStartup && now - startupBegan >= 5000) {
+          explainedStartup = true;
+          const label = stream.qualities.find((item) => item.key === stream.currentKey)?.label || '当前画质';
+          setNetdiskRecoveryNote(`正在加载视频头部和起播数据，保持 ${label}，请稍候…`);
+        }
+        if (now - startupProgress >= idleLimit || now - startupBegan >= 120000) {
+          clearInterval(startupCheck);
+          fail('网盘视频起播等待超时', false, true);
+        }
+      }, 1000);
+    }
+
+    function onStartupProgress() {
+      startupProgress = performance.now();
+    }
+
+    function onPauseStartup() {
+      if (!stream.hls) clearInterval(startupCheck);
+    }
+
+    function onWaiting() {
+      if (!hasPlayed || video.paused || video.seeking || video.ended) return;
+      const now = performance.now();
+      waitingSince ||= now;
+      waitingEvents = waitingEvents.filter((time) => now - time < 60000);
+      waitingEvents.push(now);
+      if (waitingEvents.length >= 3) fail('网盘视频频繁缓冲，正在调整画质');
+    }
+
+    function onPlaying() {
+      hasPlayed = true;
+      waitingSince = 0;
+    }
+
+    function onSeek() {
+      waitingSince = 0;
+      waitingEvents = [];
+    }
+
+    const bufferingCheck = setInterval(() => {
+      if (video.paused || video.seeking || video.ended) {
+        waitingSince = 0;
+        return;
+      }
+      if (waitingSince && performance.now() - waitingSince >= 12000) {
+        fail('网盘视频缓冲时间过长');
+      }
+    }, 1000);
+
+    async function onMediaError() {
+      if (cancelled || failed || diagnosing) return;
+      diagnosing = true;
+      const code = video.error?.code;
+      const message = video.error?.code === 3
+        ? '浏览器无法解码这一路网盘视频'
+        : video.error?.code === 4 ? '浏览器无法打开这一路网盘视频' : '网盘视频数据无法加载';
+      if (code === 3 || code === 4) {
+        setNetdiskRecoveryNote('正在检查视频响应和浏览器兼容性…');
+        const result = await inspectMediaResponse(stream.src, diagnosticController.signal);
+        if (cancelled || failed) return;
+        if (result.media) {
+          // 文件头可以读取，仍可能是后续字节请求中断。保留画质并使用有限恢复次数。
+          fail('视频头部可读取，但播放请求中断或设备无法解码', true, true);
+          return;
+        }
+        fail(result.reason, result.refreshFirst, !hasPlayed);
+      } else {
+        fail(message, code === 2, !hasPlayed);
+      }
+    }
+
+    video.addEventListener('waiting', onWaiting);
+    video.addEventListener('play', watchProgressiveStartup);
+    video.addEventListener('pause', onPauseStartup);
+    video.addEventListener('progress', onStartupProgress);
+    video.addEventListener('playing', onPlaying);
+    video.addEventListener('seeking', onSeek);
+    video.addEventListener('timeupdate', onProgress);
+    video.addEventListener('loadeddata', onReady);
+    video.addEventListener('error', onMediaError);
+    if (stream.hls) watchdog = setTimeout(() => {
+      if (video.readyState < 2) fail('网盘视频长时间未开始缓冲', false, true);
+    }, 15000);
+    else watchProgressiveStartup();
+
+    if (stream.hls) (async () => {
       try {
         const { default: Hls } = await import('hls.js');
         if (cancelled) return;
         if (Hls.isSupported()) {
-          const instance = new Hls();
-          hlsRef.current = instance;
-          instance.on(Hls.Events.ERROR, (_event, payload) => {
-            if (payload?.fatal && !cancelled) {
-              const detail = payload?.response?.code ? `HTTP ${payload.response.code}` : (payload?.details || '未知原因');
-              // eslint-disable-next-line no-console
-              console.error('[hls] fatal:', payload?.details, payload?.response?.code, payload?.response?.text);
-              setPlayerError(`网盘视频流加载失败（${detail}）：可把「播放方式」切换为下载直链、更换清晰度，或稍后重试。`);
-            }
+          instance = new Hls({
+            maxBufferLength: 60,
+            maxMaxBufferLength: 90,
+            maxBufferSize: 64 * 1024 * 1024,
+            backBufferLength: 30,
           });
+          instance.on(Hls.Events.ERROR, (_event, payload) => {
+            if (!payload?.fatal || cancelled) return;
+            const { reason, refreshFirst } = hlsFailure(payload);
+            console.error('[hls]', reason);
+            fail(reason, refreshFirst);
+          });
+          setHlsAudio({ stream, instance });
           instance.loadSource(stream.src);
           instance.attachMedia(video);
-          // 看门狗：15 秒仍无可播放数据时给出明确提示（转码流挂死不会触发 hls 报错）。
-          setTimeout(() => {
-            if (!cancelled && video.readyState < 2 && !video.error) {
-              setPlayerError('网盘视频流长时间未开始缓冲：请把「播放方式」切换为下载直链，或更换清晰度重试。');
-            }
-          }, 15000);
         } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
           video.src = stream.src;
-        } else if (!cancelled) {
-          setPlayerError('当前浏览器不支持这种网盘视频流，请换用 Chrome / Safari，或下载后本地播放。');
+        } else {
+          clearTimeout(watchdog);
+          setNetdiskRecoveryNote('');
+          setPlayerError('当前浏览器不支持网盘转码播放。可切到下载直链，或用支持 HLS 的浏览器打开。');
         }
       } catch {
-        if (!cancelled) setPlayerError('播放组件加载失败，请刷新页面重试。');
+        if (!cancelled) fail('网盘播放组件加载失败');
       }
     })();
+
     return () => {
       cancelled = true;
-      hlsRef.current?.destroy?.();
-      hlsRef.current = null;
+      diagnosticController.abort();
+      clearTimeout(watchdog);
+      clearInterval(bufferingCheck);
+      clearInterval(startupCheck);
+      video.removeEventListener('waiting', onWaiting);
+      video.removeEventListener('play', watchProgressiveStartup);
+      video.removeEventListener('pause', onPauseStartup);
+      video.removeEventListener('progress', onStartupProgress);
+      video.removeEventListener('playing', onPlaying);
+      video.removeEventListener('seeking', onSeek);
+      video.removeEventListener('timeupdate', onProgress);
+      video.removeEventListener('loadeddata', onReady);
+      video.removeEventListener('error', onMediaError);
+      if (instance) {
+        setHlsAudio((current) => current?.instance === instance ? null : current);
+        instance.destroy();
+      }
     };
-  }, [stream?.hls, stream?.src]);
+  }, [stream, reloadNetdisk, isNetdiskSource, netdiskFixedQuality]);
+
+  function resetNetdiskRecovery() {
+    netdiskRecoveryRef.current = { attempts: 0, tried: new Set() };
+    resumeNetdiskPlaybackRef.current = false;
+    setNetdiskRecoveryNote('');
+  }
 
   function changeSource(nextSourceId) {
     if (String(nextSourceId) === String(sourceId)) return;
@@ -420,6 +667,7 @@ export default function PlayerPage() {
   function onLoadedMetadata() {
     const video = videoRef.current;
     if (!video || !episode) return;
+    video.playbackRate = speed;
     let savedPosition = episode.progress.positionSeconds;
     let savedDuration = episode.progress.durationSeconds;
     if (isNetdiskSource && netdiskFid) {
@@ -505,12 +753,16 @@ export default function PlayerPage() {
   }
 
   function changeQuality(nextKey) {
+    if (isNetdiskSource) {
+      resetNetdiskRecovery();
+      setNetdiskFixedQuality(nextKey === 'auto' ? null : String(nextKey));
+    }
     const video = videoRef.current;
     seekOnLoadRef.current = Number.isFinite(video?.currentTime) ? video.currentTime : 0;
     resumedRef.current = false;
     lastSaved.current = 0;
     setDashFailure('');
-    setQualityKey(String(nextKey));
+    setQualityKey(isNetdiskSource && nextKey === 'auto' ? null : String(nextKey));
   }
 
   function changeBilibiliMode(nextMode) {
@@ -532,6 +784,7 @@ export default function PlayerPage() {
 
   function changeNetdiskMode(nextMode) {
     if (String(nextMode) === String(netdiskMode)) return;
+    resetNetdiskRecovery();
     const video = videoRef.current;
     seekOnLoadRef.current = Number.isFinite(video?.currentTime) ? video.currentTime : 0;
     resumedRef.current = false;
@@ -540,10 +793,17 @@ export default function PlayerPage() {
     setStream(null);
     setQualityKey(null);
     setNetdiskMode(String(nextMode));
+    setNetdiskFixedQuality(null);
+  }
+
+  function refreshNetdiskPlayback() {
+    resetNetdiskRecovery();
+    reloadNetdisk('1');
   }
 
   function changeNetdiskFile(nextFid) {
     if (String(nextFid) === String(netdiskFid)) return;
+    resetNetdiskRecovery();
     rememberPosition();
     flushProgress();
     seekOnLoadRef.current = 0;
@@ -581,9 +841,16 @@ export default function PlayerPage() {
         <button className="back-link" onClick={() => navigate(`/titles/${episode.titleId}`)}><ArrowLeft size={16} />返回作品详情</button>
         <span className={`save-indicator ${saving ? 'saving' : ''}`}><i />{saving ? '保存进度中…' : '进度自动保存'}</span>
       </div>
-      <div className="player-layout">
+      <header className="player-title-block">
+        <div>
+          <h1>{episode.titleName}</h1>
+          <p>{episode.titleKind === 'movie' ? episode.title || '正片' : episodeFullLabel(episode, episode.titleKind)}{episode.airDate && ` · ${episode.airDate}`}</p>
+        </div>
+        <button className="button button-glass" onClick={markWatched}><CheckCircle2 size={17} />标记已看</button>
+      </header>
+      <div className={`player-layout${theater && (stream || source?.platform === 'direct') ? ' player-layout-theater' : ''}`}>
         <div className="player-main">
-          <div className="video-shell">
+          <div className="video-shell" ref={videoShellRef}>
             {stream?.streamType === 'dash' ? (
               <DashPlayer
                 key={`${source.id}:${stream.currentKey}:${netdiskQueryFid || ''}`}
@@ -621,10 +888,19 @@ export default function PlayerPage() {
                 controls
                 playsInline
                 onLoadedMetadata={onLoadedMetadata}
+                onLoadedData={() => {
+                  if (!isNetdiskSource) return;
+                  setNetdiskRecoveryNote('');
+                  if (resumeNetdiskPlaybackRef.current) {
+                    resumeNetdiskPlaybackRef.current = false;
+                    videoRef.current?.play().catch(() => {});
+                  }
+                }}
                 onTimeUpdate={onTimeUpdate}
                 onPause={() => { rememberPosition(); saveProgress(true); }}
                 onEnded={markWatched}
                 onError={() => {
+                  if (isNetdiskSource && stream?.currentKey !== 'download') return;
                   // B 站真实流失败时自动退回内嵌播放器，而不是让用户停在报错画面。
                   if (stream?.embedUrl && source?.platform === 'bilibili') {
                     setStream(null);
@@ -635,12 +911,12 @@ export default function PlayerPage() {
                   }
                   setPlayerError(stream
                     ? (isNetdiskSource
-                      ? '网盘视频加载失败：可能是 Cookie 失效、直链过期或该编码不被浏览器支持。可重新选择文件/稍后重试，或下载后用本地播放器观看。'
+                      ? '浏览器无法播放这个原文件。可切回转码播放，或在夸克中打开。'
                       : '微博视频流加载失败：可能是地址过期、源被删除或网络受限。可稍后重试，或改用其他来源/原平台观看。')
                     : '无法加载这个直链。可能是地址失效、跨域限制、需要登录，或视频编码不受浏览器支持。请尝试其他来源或在外部播放器中打开。');
                 }}
               >
-                {subtitle && <track key={subtitle.id} kind="subtitles" src={`/api/subtitles/${subtitle.id}/vtt`} srcLang={subtitle.language} label={`${subtitle.groupName || '字幕'} ${subtitle.variant === 'traditional' ? '繁体' : ''}`} default />}
+                <SubtitleTrack subtitle={subtitle} />
                 你的浏览器不支持 HTML5 视频播放。
               </video>
             ) : mode === 'embed' && embed ? (
@@ -657,14 +933,39 @@ export default function PlayerPage() {
                 <span className="external-player-icon"><ExternalLink size={34} /></span>
                 <h2>{source ? `前往${PLATFORM_LABELS[source.platform]}观看` : '这一集还没有可用片源'}</h2>
                 <p>{source ? (netdiskLoading
-                  ? '正在读取网盘分享文件…（多层目录或大文件首次解析可能要十几秒，之后 30 分钟内秒开）'
+                  ? netdiskRecoveryNote || '正在读取网盘分享并获取播放地址…'
                   : mode === 'external' && embed ? '已切换到原平台观看，可随时切回站内观看。' : embedError || embedNote || '站内解析暂时不可用，可以前往原平台观看。') : '添加微博、B站、网盘或直链后，就可以在这里观看。'}</p>
-                {source && <a href={source.url} target="_blank" rel="noreferrer" className="button button-primary button-large">打开原平台<ExternalLink size={18} /></a>}
+                {source && isNetdiskSource && netdisk?.downloadUrl && !netdiskLoading && (
+                  <a href={netdisk.downloadUrl} download={netdisk.files.find((file) => file.fid === netdisk.selectedFid)?.name}
+                    className="button button-primary button-large"><Download size={18} />下载原文件</a>
+                )}
+                {source && (!isNetdiskSource || !netdisk?.downloadUrl || netdiskLoading) && (
+                  <a href={source.url} target="_blank" rel="noreferrer" className="button button-primary button-large">打开原平台<ExternalLink size={18} /></a>
+                )}
                 {!source && <Link to={`/titles/${episode.titleId}`} className="button button-primary">去添加片源</Link>}
               </div>
             )}
+            {subtitle?.format === 'sup' && (stream || source?.platform === 'direct') && (
+              <PgsSubtitle subtitleId={subtitle.id} videoRef={videoRef}
+                videoKey={`${source.id}:${stream?.videoUrl || stream?.src || source.url}:${netdiskQueryFid}`} />
+            )}
+            {stream && netdiskRecoveryNote && <p className="video-recovery-note" role="status">{netdiskRecoveryNote}</p>}
             {playerError && <div className="player-error"><Unlink2 size={18} /><p>{playerError}</p><a href={source.url} target="_blank" rel="noreferrer" className="button button-secondary button-small">外部打开</a><button className="icon-button subtle" onClick={() => setPlayerError('')}>×</button></div>}
           </div>
+
+          {(stream || source?.platform === 'direct') && (
+            <div className="player-glass-dock">
+              <PlaybackBuffer videoRef={videoRef}
+                videoKey={`${source.id}:${stream?.videoUrl || stream?.src || source.url}:${netdiskQueryFid}`} />
+              <DesktopPlaybackTools key={stream?.videoUrl || stream?.src || source.url}
+                videoRef={videoRef} shellRef={videoShellRef} theater={theater} isNetdisk={isNetdiskSource}
+                hdr={Boolean(stream?.hdr || ['HDR（PQ）', 'HDR（HLG）', 'Dolby Vision'].includes(stream?.mediaInfo?.dynamicRange))}
+                onToggleTheater={() => setTheater((enabled) => !enabled)} />
+              <PlaybackInfo key={stream?.videoUrl || stream?.src || source.url} videoRef={videoRef}
+                stream={stream} isNetdisk={isNetdiskSource}
+                hls={hlsAudio?.stream === stream ? hlsAudio?.instance : null} />
+            </div>
+          )}
 
           {source && source.platform !== 'direct' && !stream && !isNetdiskSource && (
             <div className="embed-toolbar">
@@ -699,6 +1000,37 @@ export default function PlayerPage() {
             </p>
           )}
 
+          <div className="player-controls-panel">
+            <label><span>片源</span><select value={sourceId} onChange={(e) => changeSource(e.target.value)}>{data.sources.map((item, index) => <option key={item.id} value={item.id}>{PLATFORM_LABELS[item.platform]} · {item.quality || item.groupName || `来源 ${index + 1}`}</option>)}</select></label>
+            <label><span>字幕</span><select value={subtitleId} onChange={(e) => setSubtitleId(e.target.value)} disabled={!playableSubtitles.length}><option value="">不加载字幕</option>{playableSubtitles.map((item) => <option key={item.id} value={item.id}>{item.groupName || item.fileName || '字幕'}{item.variant === 'traditional' ? ' · 繁体' : item.variant === 'simplified' ? ' · 简体' : ''} · {item.format.toUpperCase()}</option>)}</select></label>
+            {(stream?.qualities.length > 0 || (isNetdiskSource && netdisk?.qualities.length > 0)) && (
+              <label><span>{isNetdiskSource && netdiskFixedQuality ? '清晰度 · 固定' : '清晰度'}</span><select value={isNetdiskSource ? netdiskFixedQuality || 'auto' : String(stream.currentKey)} disabled={isNetdiskSource && netdiskLoading} onChange={(e) => changeQuality(e.target.value)}>
+                {isNetdiskSource && <option value="auto">自动{!netdiskFixedQuality ? ` · ${(stream?.qualities || netdisk?.qualities || []).find((item) => item.key === (stream?.currentKey || netdisk?.currentKey))?.label || ''}` : ''}</option>}
+                {(stream?.qualities || netdisk?.qualities || []).map((item) => {
+                const unsupported = item.videoCodecs && !mediaTypeSupported(`video/mp4; codecs="${item.videoCodecs}"`);
+                return <option key={item.key} value={item.key} disabled={Boolean(unsupported)}>{item.label}{unsupported ? ' · 浏览器不支持' : ''}</option>;
+              })}</select></label>
+            )}
+            {source?.platform === 'bilibili' && (
+              <label><span>播放方式</span><select value={bilibiliMode} onChange={(e) => changeBilibiliMode(e.target.value)}>
+                <option value="auto">自动（兼容优先）</option>
+                <option value="dash">DASH 分片（1080P / 4K / HDR）</option>
+                <option value="mp4">MP4 直链（≤1080P）</option>
+                <option value="embed">官方内嵌播放器</option>
+              </select></label>
+            )}
+            <label><span>倍速</span><select value={speed} onChange={(e) => changeSpeed(e.target.value)} disabled={source?.platform !== 'direct' && !stream}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
+            {source && <a href={source.url} target="_blank" rel="noreferrer" className="button button-ghost"><ExternalLink size={16} />外部打开</a>}
+            <div className="player-subtitle-actions">
+              {isNetdiskSource && (
+                <button type="button" className="button button-secondary button-small" onClick={refreshNetdiskPlayback} disabled={netdiskLoading}>
+                  {netdiskLoading ? '正在解析网盘…' : '重新解析网盘'}
+                </button>
+              )}
+              <button type="button" className="button button-secondary button-small" onClick={() => setSubtitleDialog(true)}><Captions size={16} />识别夸克字幕</button>
+            </div>
+          </div>
+
           {isNetdiskSource && netdisk && (
             <div className="netdisk-file-bar">
               <label>
@@ -715,10 +1047,11 @@ export default function PlayerPage() {
                 <span>播放方式</span>
                 <select value={netdiskMode} onChange={(e) => changeNetdiskMode(e.target.value)} disabled={netdiskLoading}>
                   <option value="transcode">转码播放（推荐）</option>
-                  <option value="download">下载直链（大文件兜底）</option>
+                  <option value="download">{netdisk.originalDownloadOnly ? '获取原文件下载链接' : '下载直链（大文件兜底）'}</option>
                 </select>
               </label>
-              {netdisk.truncated && <span className="muted">文件较多，仅扫描了部分目录，可直接选择已列出的文件。</span>}
+              {netdisk.truncated && <span className="muted">部分目录未能完整读取，可先选择已列出的文件。</span>}
+              {netdisk.playNotice && <span className="form-hint" role="status">{netdisk.playNotice}</span>}
               {!stream && netdisk.playError && <span className="netdisk-error-text">{netdisk.playError}</span>}
             </div>
           )}
@@ -734,34 +1067,12 @@ export default function PlayerPage() {
             </form>
           )}
 
-          <div className="player-title-block">
-            <div><p className="eyebrow">{episode.titleName}</p><h1>{episodeFullLabel(episode, episode.titleKind)}</h1>{episode.airDate && <p className="muted">播出日期 {episode.airDate}</p>}</div>
-            <button className="button button-secondary" onClick={markWatched}><CheckCircle2 size={17} />标记已看</button>
-          </div>
-
-          <div className="player-controls-panel">
-            <label><span>片源</span><select value={sourceId} onChange={(e) => changeSource(e.target.value)}>{data.sources.map((item, index) => <option key={item.id} value={item.id}>{PLATFORM_LABELS[item.platform]} · {item.quality || item.groupName || `来源 ${index + 1}`}</option>)}</select></label>
-            <label><span>字幕</span><select value={subtitleId} onChange={(e) => setSubtitleId(e.target.value)} disabled={!playableSubtitles.length}><option value="">不加载字幕</option>{playableSubtitles.map((item) => <option key={item.id} value={item.id}>{item.groupName || item.fileName || '字幕'}{item.variant === 'traditional' ? ' · 繁体' : item.variant === 'simplified' ? ' · 简体' : ''} · {item.format.toUpperCase()}</option>)}</select></label>
-            {stream && stream.qualities.length > 0 && (
-              <label><span>清晰度</span><select value={String(stream.currentKey)} onChange={(e) => changeQuality(e.target.value)}>{stream.qualities.map((item) => {
-                const unsupported = item.videoCodecs && !window.MediaSource?.isTypeSupported(`video/mp4; codecs="${item.videoCodecs}"`);
-                return <option key={item.key} value={item.key} disabled={Boolean(unsupported)}>{item.label}{unsupported ? ' · 浏览器不支持' : ''}</option>;
-              })}</select></label>
-            )}
-            {source?.platform === 'bilibili' && (
-              <label><span>播放方式</span><select value={bilibiliMode} onChange={(e) => changeBilibiliMode(e.target.value)}>
-                <option value="auto">自动（分片优先）</option>
-                <option value="dash">DASH 分片（1080P/4K）</option>
-                <option value="mp4">MP4 直链（≤1080P）</option>
-                <option value="embed">官方内嵌播放器</option>
-              </select></label>
-            )}
-            <label><span>倍速</span><select value={speed} onChange={(e) => changeSpeed(e.target.value)} disabled={source?.platform !== 'direct' && !stream}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
-            {source && <a href={source.url} target="_blank" rel="noreferrer" className="button button-ghost"><ExternalLink size={16} />外部打开</a>}
-            <div className="player-subtitle-actions">
-              <button type="button" className="button button-secondary button-small" onClick={() => setSubtitleDialog(true)}><Captions size={16} />识别夸克字幕</button>
-            </div>
-          </div>
+          {subtitle?.format === 'sup' && (stream || source?.platform === 'direct') && videoShellRef.current?.requestFullscreen && (
+            <button className="button button-secondary button-small subtitle-fullscreen" type="button"
+              onClick={() => videoShellRef.current?.requestFullscreen().catch((err) => toast(err.message, 'error'))}>
+              带字幕全屏
+            </button>
+          )}
           {subtitle && <p className="subtitle-support-note"><Captions size={15} />正在使用 {subtitle.groupName || subtitle.fileName || '未标注字幕组'} 的 {subtitle.format.toUpperCase()} 字幕。若时间轴不同，请在详情页切换适用版本；ASS 特效字幕请下载后使用本地播放器。</p>}
           {source && source.platform !== 'direct' && !stream && mode === 'embed' && embed && (
             <p className="subtitle-support-note">
@@ -771,8 +1082,14 @@ export default function PlayerPage() {
               )}
             </p>
           )}
+          {stream?.hdr && (
+            <p className="subtitle-support-note">已选 HDR 片源。HDR 显示效果取决于浏览器、系统设置和屏幕。</p>
+          )}
           {source?.platform === 'bilibili' && dashFailure && (
             <p className="subtitle-support-note">DASH 播放失败：{dashFailure}{stream?.streamType === 'mp4' ? '。已切换到 MP4 直链。' : embed ? '。已切换到官方内嵌播放器。' : ''}</p>
+          )}
+          {source?.platform === 'bilibili' && stream?.qualityNotice && (
+            <p className="subtitle-support-note" role="status">{stream.qualityNotice}</p>
           )}
           {subtitleDialog && (
             <QuarkSubtitleDialog key={episodeId} episodeId={episodeId}
@@ -784,7 +1101,7 @@ export default function PlayerPage() {
 
         <aside className="player-aside">
           <section className="aside-card">
-            <div className="section-heading"><div><h2>本集来源</h2><p>{data.sources.length} 个记录</p></div></div>
+            <div className="section-heading"><div><h2>片源</h2><p>{data.sources.length} 个来源</p></div></div>
             <div className="player-source-list">
               {data.sources.map((item) => (
                 <button key={item.id} className={`player-source-item ${String(item.id) === String(sourceId) ? 'active' : ''}`} onClick={() => changeSource(item.id)}>

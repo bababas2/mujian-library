@@ -79,7 +79,7 @@ app.use((error, _req, res, _next) => {
     message = '提交内容过大';
   } else if (error.code === 'LIMIT_FILE_SIZE') {
     status = 413;
-    message = '字幕文件不能超过 20 MB';
+    message = '字幕文件超过上传上限（SUP 64 MB，其他格式 20 MB）';
   } else if (error instanceof SyntaxError && 'body' in error) {
     status = 400;
     message = '请求数据格式不正确';

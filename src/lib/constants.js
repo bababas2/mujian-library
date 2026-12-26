@@ -30,7 +30,7 @@ export const VARIANT_LABELS = {
 };
 
 export const FORMAT_LABELS = {
-  srt: 'SRT', vtt: 'VTT', ass: 'ASS', ssa: 'SSA', sub: 'SUB',
+  srt: 'SRT', vtt: 'VTT', sup: 'SUP', ass: 'ASS', ssa: 'SSA', sub: 'SUB',
 };
 
 export const TITLE_STATUS_OPTIONS = Object.entries(WATCH_LABELS).map(([value, label]) => ({ value, label }));

@@ -44,7 +44,7 @@ export default function QuarkSubtitleDialog({ episodeId, source, onClose, onAdde
   }
 
   return (
-    <Modal open title="识别夸克字幕" description="从夸克分享中选一份 SRT 或 VTT 字幕，添加到当前分集。"
+    <Modal open title="识别夸克字幕" description="从夸克分享导入字幕。SUP 最大 64 MB，SRT 和 VTT 最大 20 MB。"
       onClose={() => { if (!busy) onClose(); }}>
       <form className="form-grid" onSubmit={scan}>
         <Field label="夸克分享链接">
@@ -75,7 +75,7 @@ export default function QuarkSubtitleDialog({ episodeId, source, onClose, onAdde
             </div>
           </>
         )}
-        {found && !found.files.length && <p className="form-hint" role="status">已扫描的目录中没有找到 SRT 或 VTT 字幕。</p>}
+        {found && !found.files.length && <p className="form-hint" role="status">已扫描的目录中没有找到 SRT、VTT 或 SUP 字幕。</p>}
         {found?.truncated && <p className="form-hint">分享目录较多，仅扫描了部分目录。</p>}
         <FormError>{error}</FormError>
       </form>

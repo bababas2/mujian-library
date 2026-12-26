@@ -54,6 +54,7 @@ export const config = {
   cookieSecure: process.env.COOKIE_SECURE === 'true',
   sessionDays: 30,
   maxSubtitleSize: 20 * 1024 * 1024,
+  maxSupSubtitleSize: 64 * 1024 * 1024,
   // B 站登录 Cookie（SESSDATA 值或整段 Cookie）。配置后 B 站来源改用真实流播放并可切换清晰度。
   bilibiliCookie: bilibiliCookie && !bilibiliCookie.includes('=') ? `SESSDATA=${bilibiliCookie}` : bilibiliCookie,
   bilibiliApiBase: (process.env.BILIBILI_API_BASE || 'https://api.bilibili.com').trim(),

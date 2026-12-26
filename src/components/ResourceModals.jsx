@@ -188,12 +188,12 @@ export function SubtitleModal({ open, onClose, subtitle, episode, episodes = [],
     } catch (err) { setError(err.message); } finally { setSaving(false); }
   }
 
-  return <Modal open={open} onClose={onClose} title={subtitle ? '编辑字幕信息' : '添加字幕'} description="ASS / SSA 可完整保存和下载；首版站内播放支持 SRT / VTT。" size="large" footer={<ModalFooter saving={saving} onClose={onClose} submitLabel={subtitle ? '保存修改' : '添加字幕'} disabled={!subtitle && !embedded && !file} />}>
+  return <Modal open={open} onClose={onClose} title={subtitle ? '编辑字幕信息' : '添加字幕'} description="站内播放支持 SRT、VTT 和 SUP（PGS）。ASS 和 SSA 可保存并下载。" size="large" footer={<ModalFooter saving={saving} onClose={onClose} submitLabel={subtitle ? '保存修改' : '添加字幕'} disabled={!subtitle && !embedded && !file} />}>
     <form id="resource-form" className="form-grid" onSubmit={submit}>
       {!subtitle && <Field label="所属分集" required className="span-2"><select value={selectedEpisode} onChange={(e) => { setSelectedEpisode(e.target.value); update('versionId', ''); }} required><option value="">选择分集</option>{episodes.map((item) => <option key={item.id} value={item.id}>{item.episodeNumber != null ? `第 ${item.episodeNumber} ${item.titleKind === 'variety' ? '期' : '集'}` : item.title || `分集 #${item.id}`}{item.title ? ` · ${item.title}` : ''}</option>)}</select></Field>}
       {!subtitle && <div className="span-2 checkbox-row"><label><input type="checkbox" checked={embedded} onChange={(e) => setEmbedded(e.target.checked)} />这是内嵌字幕，只记录信息，不上传文件</label></div>}
-      {!subtitle && !embedded && <Field label="字幕文件" required hint="SRT / VTT / ASS / SSA / SUB，最大 20 MB" className="span-2">
-        <input type="file" accept=".srt,.vtt,.ass,.ssa,.sub" required={!embedded} onChange={(e) => setFile(e.target.files?.[0] || null)} />
+      {!subtitle && !embedded && <Field label="字幕文件" required hint="SUP 最大 64 MB，其余字幕格式最大 20 MB" className="span-2">
+        <input type="file" accept=".srt,.vtt,.sup,.ass,.ssa,.sub" required={!embedded} onChange={(e) => setFile(e.target.files?.[0] || null)} />
       </Field>}
       <Field label="字幕组" list="subtitle-group-options"><input value={form.groupName || ''} onChange={(e) => update('groupName', e.target.value)} placeholder="例如：某字幕组" /><datalist id="subtitle-group-options">{groups.map((group) => <option key={group.id} value={group.name} />)}</datalist></Field>
       <Field label="适用片源版本"><select value={form.versionId || ''} onChange={(e) => update('versionId', e.target.value)}><option value="">未指定版本</option>{episodeVersions.map((version) => <option key={version.id} value={version.id}>{version.name}{version.quality ? ` · ${version.quality}` : ''}</option>)}</select></Field>

@@ -202,6 +202,9 @@ async function buildBilibiliStream(parsed, cid, qnNumber, platform, meta) {
   };
 }
 
+const BILIBILI_HDR_QN = 125;
+const BILIBILI_DASH_FLAGS = 16 | 64 | 128; // DASH、HDR、4K
+
 /**
  * DASH 分片模式（fnval=16）：1080P+/4K 的唯一来源，音视频分离的 fMP4 流（m4s）。
  * 每个清晰度可能同时有 H.265/H.264 两路，优先 H.264（MSE 兼容性最好）。
@@ -211,14 +214,24 @@ async function buildBilibiliDash(parsed, cid, meta) {
   const base = config.bilibiliApiBase.replace(/\/+$/, '');
   const query = parsed.bvid ? `bvid=${parsed.bvid}` : `aid=${parsed.aid}`;
   const cookie = platformCookie('bilibili');
-  const play = await fetchJson(
-    `${base}/x/player/playurl?${query}&cid=${cid}&qn=120&fnval=16&fnver=0&fourk=1&platform=pc&high_quality=1`,
-    { referer: BILIBILI_REFERER, cookie, redirect: 'error' },
-  );
-  const data = play.ok ? play.data?.data : null;
+  let dashError = 'B 站没有返回 DASH 分片流';
+  async function loadDash(qn, flags) {
+    const play = await fetchJson(
+      `${base}/x/player/playurl?${query}&cid=${cid}&qn=${qn}&fnval=${flags}&fnver=0&fourk=1&platform=pc&high_quality=1`,
+      { referer: BILIBILI_REFERER, cookie, redirect: 'error' },
+    );
+    const data = play.ok ? play.data?.data : null;
+    if (!play.ok) dashError = `B 站高清接口请求失败（HTTP ${play.status || '连接失败'}）`;
+    else if (play.data?.code) dashError = `B 站高清接口返回错误（${play.data.code}）`;
+    const video = data?.dash?.video;
+    const audio = data?.dash?.audio;
+    return Array.isArray(video) && video.length && Array.isArray(audio) && audio.length ? data : null;
+  }
+
+  const data = await loadDash(BILIBILI_HDR_QN, BILIBILI_DASH_FLAGS) || await loadDash(120, 16);
   const dash = data?.dash;
-  if (!dash || !Array.isArray(dash.video) || dash.video.length === 0 || !Array.isArray(dash.audio) || dash.audio.length === 0) {
-    return { error: 'B 站没有返回 DASH 分片流' };
+  if (!dash) {
+    return { error: dashError };
   }
   const labels = qnLabelsOf(data);
   const codecRank = (item) => (/avc1/i.test(String(item.codecs)) ? 0 : /hev1|hvc1/i.test(String(item.codecs)) ? 1 : 2);
@@ -236,7 +249,9 @@ async function buildBilibiliDash(parsed, cid, meta) {
   const qualities = [...byQn.keys()].sort((a, b) => b - a).map((qn) => {
     const videoCodecs = String(byQn.get(qn).codecs || '');
     const hevc = /hev1|hvc1/i.test(videoCodecs);
-    return { key: `d${qn}`, label: `${labels.get(qn) || `${qn}P`}${hevc ? '（HEVC）' : ''}`, videoCodecs };
+    const hdr = qn === BILIBILI_HDR_QN;
+    const label = hdr ? 'HDR 真彩' : labels.get(qn) || `${qn}P`;
+    return { key: `d${qn}`, label: `${label}${hevc ? '（HEVC）' : ''}`, videoCodecs, ...(hdr ? { hdr } : {}) };
   });
   const timelength = Number(data.timelength);
   const durationSeconds = timelength > 0 ? timelength / 1000 : Number(meta?.duration) || 0;
@@ -261,13 +276,14 @@ async function buildBilibiliDash(parsed, cid, meta) {
     async pick(qn) {
       // 未指定档位时优先选 H.264（avc1）：MSE 兼容性最好，4K 档常常只有 HEVC，
       // 盲选最高档会导致初始化成功但解码黑屏，宁可选 AVC 的 1080P。
-      const keys = [...byQn.keys()];
+      const keys = [...byQn.keys()].filter((key) => key !== BILIBILI_HDR_QN);
+      if (qn === BILIBILI_HDR_QN && !byQn.has(qn)) return { error: 'B 站未提供这个片源的 HDR 档位' };
       let target = null;
       if (qn && byQn.get(qn)) {
         target = qn;
       } else {
         const avcKeys = keys.filter((key) => /avc1/i.test(String(byQn.get(key).codecs)));
-        target = avcKeys.length ? Math.max(...avcKeys) : Math.max(...keys);
+        target = keys.length ? Math.max(...(avcKeys.length ? avcKeys : keys)) : null;
       }
       const video = byQn.get(target);
       if (!video) return { error: '没有找到这一清晰度的 DASH 分片' };
@@ -283,6 +299,7 @@ async function buildBilibiliDash(parsed, cid, meta) {
         videoCodecs: String(video.codecs || ''),
         audioCodecs: String(audio.codecs || ''),
         currentKey: `d${video.id}`,
+        ...(target === BILIBILI_HDR_QN ? { hdr: true } : {}),
         qualities,
         durationSeconds: durationSeconds > 0 ? durationSeconds : null,
         videoTitle: meta?.title || '',
@@ -323,7 +340,9 @@ async function resolveBilibiliStream(parsed, qnKey) {
   }
 
   const wanted = String(qnKey || 'auto');
-  const dash = wanted.startsWith('m') ? null : await buildBilibiliDash(parsed, cid, meta).catch(() => null);
+  // MP4 回退仅改变当前播放方式，不能同时移除1080P/4K的DASH切换入口。
+  const dashResult = await buildBilibiliDash(parsed, cid, meta).catch(() => null);
+  const dash = dashResult?.byQn ? dashResult : null;
   const dashQn = wanted.match(/^d(\d+)$/)?.[1];
   const dashOnly = wanted === 'd';
   const mp4Qn = wanted.match(/^[md](\d+)$/)?.[1] || (/^\d+$/.test(wanted) ? wanted : '80');
@@ -355,8 +374,11 @@ async function resolveBilibiliStream(parsed, qnKey) {
     }
   }
 
-  if (attempt?.streamUrl) return attempt;
-  return { error: attempt?.error || dash?.error || '无法获取 B 站播放地址' };
+  if (attempt?.streamUrl) {
+    if (!dash) attempt.qualityNotice = `${dashResult?.error || '暂未取得高清分片列表'}；当前显示实际可用的 MP4 画质，可稍后重试或使用官方播放器。`;
+    return attempt;
+  }
+  return { error: attempt?.error || dashResult?.error || '无法获取 B 站播放地址' };
 }
 
 router.get('/bilibili', async (req, res) => {
@@ -475,7 +497,9 @@ router.get('/status', async (_req, res) => {
 /* ------------------------------ 夸克 / UC 网盘 ------------------------------ */
 
 router.get('/netdisk', async (req, res) => {
-  const result = await resolveNetdisk(req.query.url, req.query.fid, req.query.pwd, req.query.quality || '');
+  const result = await resolveNetdisk(req.query.url, req.query.fid, req.query.pwd, req.query.quality || '', {
+    refresh: req.query.refresh === '1', freshStream: req.query.refresh === 'stream',
+  });
   res.json(result);
 });
 

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import SubtitleTrack from './SubtitleTrack.jsx';
+import { mediaSourceConstructor } from '../lib/media-source.js';
 
 const HIGH_WATER_SECONDS = 30;
 const INDEX_CHUNK_BYTES = 262144;
@@ -149,12 +150,19 @@ function waitForUpdateEnd(sourceBuffer) {
  * 这里每个轨道只有 append/abort 串行，下载循环独立运行。
  */
 function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs, onFatal }) {
-  const mediaSource = new MediaSource();
+  const MediaSourceType = mediaSourceConstructor();
+  if (!MediaSourceType) throw new Error('当前浏览器不支持音视频分片合流，请使用兼容直链或原平台播放');
+  const managed = !globalThis.MediaSource && Boolean(globalThis.ManagedMediaSource);
+  const originalRemotePlayback = video.disableRemotePlayback;
+  // iOS ManagedMediaSource 在禁用远程播放后才能附加到 video。
+  if (managed) video.disableRemotePlayback = true;
+  const mediaSource = new MediaSourceType();
   const objectUrl = URL.createObjectURL(mediaSource);
   const controller = new AbortController();
   const tracks = {};
   let started = false;
   let fatalSent = false;
+  let startupTimer;
 
   function fatal(message) {
     if (fatalSent || controller.signal.aborted) return;
@@ -219,6 +227,7 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
 
   function pumpTrack(track) {
     if (!track) return;
+    if (managed && mediaSource.streaming === false) return;
     if (track.pumping) {
       track.needsPump = true;
       return;
@@ -228,6 +237,7 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
       do {
         track.needsPump = false;
         while (!controller.signal.aborted && track.index < track.segments.length) {
+          if (managed && mediaSource.streaming === false) break;
           if (bufferedAhead(track.sourceBuffer, video.currentTime) > HIGH_WATER_SECONDS) break;
           const seekVersion = track.seekVersion;
           const segment = track.segments[track.index];
@@ -278,6 +288,21 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
   const onTimeUpdate = () => pumpAll();
   const onWaiting = () => pumpAll();
   const onPlaying = () => pumpAll();
+  function watchStartup() {
+    clearTimeout(startupTimer);
+    if (managed && mediaSource.streaming === false) return;
+    startupTimer = setTimeout(() => {
+      if (!controller.signal.aborted && video.readyState < 2 && !video.error
+        && !(managed && mediaSource.streaming === false)) {
+        fatal('DASH 分片长时间未缓冲到可播放数据');
+      }
+    }, 15000);
+  }
+  const onStartStreaming = () => {
+    pumpAll();
+    if (tracks.v && tracks.a) watchStartup();
+  };
+  if (managed) mediaSource.addEventListener('startstreaming', onStartStreaming);
 
   mediaSource.addEventListener('sourceopen', () => {
     if (started) return;
@@ -286,10 +311,10 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
       try {
         const videoType = `video/mp4; codecs="${videoCodecs}"`;
         const audioType = `audio/mp4; codecs="${audioCodecs}"`;
-        if (videoCodecs && !MediaSource.isTypeSupported(videoType)) {
+        if (videoCodecs && !MediaSourceType.isTypeSupported(videoType)) {
           throw new Error(`浏览器不支持视频编码 ${videoCodecs}`);
         }
-        if (audioCodecs && !MediaSource.isTypeSupported(audioType)) {
+        if (audioCodecs && !MediaSourceType.isTypeSupported(audioType)) {
           throw new Error(`浏览器不支持音频编码 ${audioCodecs}`);
         }
         const sbV = mediaSource.addSourceBuffer(videoType);
@@ -308,11 +333,7 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
         await append(tracks.a, tracks.a.init);
         pumpAll();
         // 看门狗：初始化成功但 15 秒后仍没有可播放数据时触发回退，避免无声黑屏。
-        setTimeout(() => {
-          if (!controller.signal.aborted && video.readyState < 2 && !video.error) {
-            fatal('DASH 分片长时间未缓冲到可播放数据');
-          }
-        }, 15000);
+        watchStartup();
       } catch (error) {
         if (error?.name !== 'AbortError') fatal(`DASH 初始化失败：${error.message}`);
       }
@@ -337,12 +358,17 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
     },
     abort() {
       controller.abort();
+      clearTimeout(startupTimer);
       for (const track of [tracks.v, tracks.a]) {
         if (track) {
           try { track.sourceBuffer.abort(); } catch { /* 忽略 */ }
         }
       }
       URL.revokeObjectURL(objectUrl);
+      if (managed) {
+        mediaSource.removeEventListener('startstreaming', onStartStreaming);
+        video.disableRemotePlayback = originalRemotePlayback;
+      }
     },
   };
 }

@@ -3,10 +3,12 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { config } from './config.js';
 import { HttpError } from './auth.js';
+import { parsePgs } from '../shared/pgs.js';
 
 const allowedExtensions = new Map([
   ['.srt', 'srt'],
   ['.vtt', 'vtt'],
+  ['.sup', 'sup'],
   ['.ass', 'ass'],
   ['.ssa', 'ssa'],
   ['.sub', 'sub'],
@@ -15,12 +17,24 @@ const allowedExtensions = new Map([
 export function subtitleExtension(fileName) {
   const extension = path.extname(String(fileName || '')).toLowerCase();
   const format = allowedExtensions.get(extension);
-  if (!format) throw new HttpError(400, '字幕仅支持 SRT、VTT、ASS、SSA 或 SUB 文件');
+  if (!format) throw new HttpError(400, '字幕仅支持 SRT、VTT、SUP、ASS、SSA 或 SUB 文件');
   return { extension, format };
+}
+
+export function subtitleSizeLimit(fileName) {
+  return path.extname(fileName).toLowerCase() === '.sup' ? config.maxSupSubtitleSize : config.maxSubtitleSize;
+}
+
+export function checkSubtitleSize(size, limit) {
+  if (size > limit) throw new HttpError(413, `字幕文件超过 ${limit / (1024 * 1024)} MB 上限`);
 }
 
 export function saveSubtitleFile(buffer, originalName) {
   const { extension, format } = subtitleExtension(originalName);
+  checkSubtitleSize(buffer.length, subtitleSizeLimit(originalName));
+  if (format === 'sup') {
+    try { parsePgs(buffer); } catch { throw new HttpError(422, '这不是有效的蓝光 PGS/SUP 字幕'); }
+  }
   const storedName = `${Date.now()}-${randomUUID()}${extension}`;
   fs.writeFileSync(path.join(config.subtitleDir, storedName), buffer, { flag: 'wx' });
   return { storedName, format, size: buffer.length };
