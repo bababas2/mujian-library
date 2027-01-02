@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag, for example v1.0.3
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -14,10 +20,13 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          ref: refs/tags/${{ env.RELEASE_TAG }}
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
@@ -25,7 +34,7 @@ jobs:
       - name: Verify release tag
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          if ($env:GITHUB_REF_NAME -ne "v$version") {
+          if ($env:RELEASE_TAG -ne "v$version") {
             throw "Tag must match package.json version v$version"
           }
           "PACKAGE_VERSION=$version" >> $env:GITHUB_ENV
@@ -48,5 +57,5 @@ jobs:
           } finally { $zip.Dispose() }
           $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $name" | Set-Content -Path "$archive.sha256" -Encoding ascii
-          gh release create $env:GITHUB_REF_NAME $archive "$archive.sha256" --verify-tag --prerelease --latest=false --title "幕间 Windows $env:PACKAGE_VERSION" --notes-file desktop/RELEASE-NOTES.md
+          gh release create $env:RELEASE_TAG $archive "$archive.sha256" --verify-tag --prerelease --latest=false --title "幕间 Windows $env:PACKAGE_VERSION" --notes-file desktop/RELEASE-NOTES.md
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
