@@ -1,0 +1,52 @@
+name: Windows portable release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Verify release tag
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag must match package.json version v$version"
+          }
+          "PACKAGE_VERSION=$version" >> $env:GITHUB_ENV
+      - run: npm ci
+      - run: npm run check
+      - run: node tests/bilibili-quality-options.mjs
+      - run: npm run desktop:win
+      - name: Verify package and publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = "Mujian-$env:PACKAGE_VERSION-Windows-x64.zip"
+          $archive = Join-Path release $name
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $archive))
+          try {
+            foreach ($entry in @('Mujian/Mujian.exe', 'Mujian/resources/app.asar')) {
+              if (-not $zip.GetEntry($entry)) { throw "Missing $entry" }
+            }
+          } finally { $zip.Dispose() }
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content -Path "$archive.sha256" -Encoding ascii
+          gh release create $env:GITHUB_REF_NAME $archive "$archive.sha256" --verify-tag --prerelease --latest=false --title "幕间 Windows $env:PACKAGE_VERSION" --notes-file desktop/RELEASE-NOTES.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
