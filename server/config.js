@@ -3,10 +3,13 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-try {
-  process.loadEnvFile(path.join(root, '.env'));
-} catch (error) {
-  if (error.code !== 'ENOENT') throw error;
+const isDesktop = process.env.MUJIAN_DESKTOP === '1';
+if (!isDesktop) {
+  try {
+    process.loadEnvFile(path.join(root, '.env'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
 }
 
 const dataDir = path.resolve(root, process.env.DATA_DIR || 'data');
@@ -49,6 +52,7 @@ export const config = {
   subtitleDir: path.join(dataDir, 'subtitles'),
   distDir: path.join(root, 'dist'),
   port: Number(process.env.PORT || 3001),
+  host: isDesktop ? '127.0.0.1' : '0.0.0.0',
   sessionSecret,
   isProduction,
   cookieSecure: process.env.COOKIE_SECURE === 'true',

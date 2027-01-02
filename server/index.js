@@ -93,7 +93,7 @@ app.use((error, _req, res, _next) => {
   });
 });
 
-app.listen(config.port, '0.0.0.0', () => {
+export const httpServer = app.listen(config.port, config.host, () => {
   console.log(`幕间 API 已启动: http://localhost:${config.port}`);
   console.log(`数据目录: ${config.dataDir}`);
 });

@@ -72,6 +72,8 @@ async function resolveShortLink(start, allowedHosts = BILIBILI_HOSTS) {
 
 const streamCache = new Map();
 const STREAM_CACHE_TTL = 5 * 60 * 1000;
+const bilibiliQualityCatalog = new Map();
+const BILIBILI_QUALITY_TTL = 20 * 60 * 1000;
 const BILIBILI_REFERER = 'https://www.bilibili.com/';
 
 function readStreamCache(key) {
@@ -90,6 +92,40 @@ function writeStreamCache(key, payload) {
     if (oldest !== undefined) streamCache.delete(oldest);
   }
   streamCache.set(key, { at: Date.now(), payload });
+}
+
+function mergeBilibiliQualities(key, stream, isFresh) {
+  if (stream.authRejected) {
+    bilibiliQualityCatalog.delete(key);
+    for (const cacheKey of streamCache.keys()) {
+      if (cacheKey.startsWith(`${key}:`)) streamCache.delete(cacheKey);
+    }
+  }
+  const now = Date.now();
+  const previous = bilibiliQualityCatalog.get(key);
+  const known = new Map([...(previous || [])].filter(([, entry]) => now - entry.at < BILIBILI_QUALITY_TTL));
+  const current = new Map((stream.qualities || []).map((item) => [item.key, item]));
+  if (isFresh) for (const [id, item] of current) known.set(id, { item, at: now });
+  if (known.size) {
+    if (!bilibiliQualityCatalog.has(key) && bilibiliQualityCatalog.size >= 100) {
+      bilibiliQualityCatalog.delete(bilibiliQualityCatalog.keys().next().value);
+    }
+    bilibiliQualityCatalog.set(key, known);
+  } else {
+    bilibiliQualityCatalog.delete(key);
+  }
+  const qualities = [...current.values()];
+  for (const [id, { item }] of known) {
+    if (!current.has(id)) qualities.push({ ...item, needsRefresh: true });
+  }
+  qualities.sort((a, b) => Number(b.key.slice(1)) - Number(a.key.slice(1)));
+  return {
+    ...stream,
+    qualities,
+    qualityNotice: qualities.some((item) => item.needsRefresh)
+      ? '这次接口只返回了部分画质。标为「可重试」的档位以前可用，选择后会重新取流。'
+      : stream.qualityNotice,
+  };
 }
 
 /**
@@ -210,17 +246,19 @@ const BILIBILI_DASH_FLAGS = 16 | 64 | 128; // DASH、HDR、4K
  * 每个清晰度可能同时有 H.265/H.264 两路，优先 H.264（MSE 兼容性最好）。
  * 返回 pick(qn) 在真正选定档位时才做节点探测与签名，避免浪费请求。
  */
-async function buildBilibiliDash(parsed, cid, meta) {
+async function buildBilibiliDash(parsed, cid, meta, requestedQn) {
   const base = config.bilibiliApiBase.replace(/\/+$/, '');
   const query = parsed.bvid ? `bvid=${parsed.bvid}` : `aid=${parsed.aid}`;
   const cookie = platformCookie('bilibili');
   let dashError = 'B 站没有返回 DASH 分片流';
+  let authRejected = false;
   async function loadDash(qn, flags) {
     const play = await fetchJson(
       `${base}/x/player/playurl?${query}&cid=${cid}&qn=${qn}&fnval=${flags}&fnver=0&fourk=1&platform=pc&high_quality=1`,
       { referer: BILIBILI_REFERER, cookie, redirect: 'error' },
     );
     const data = play.ok ? play.data?.data : null;
+    authRejected ||= [401, 403].includes(play.status) || [-101, -111].includes(Number(play.data?.code));
     if (!play.ok) dashError = `B 站高清接口请求失败（HTTP ${play.status || '连接失败'}）`;
     else if (play.data?.code) dashError = `B 站高清接口返回错误（${play.data.code}）`;
     const video = data?.dash?.video;
@@ -228,10 +266,15 @@ async function buildBilibiliDash(parsed, cid, meta) {
     return Array.isArray(video) && video.length && Array.isArray(audio) && audio.length ? data : null;
   }
 
-  const data = await loadDash(BILIBILI_HDR_QN, BILIBILI_DASH_FLAGS) || await loadDash(120, 16);
+  let data = await loadDash(BILIBILI_HDR_QN, BILIBILI_DASH_FLAGS);
+  if (!data || (requestedQn && requestedQn !== BILIBILI_HDR_QN
+    && !data.dash.video.some((item) => Number(item.id) === requestedQn && item.base_url))) {
+    const fallback = await loadDash(requestedQn === BILIBILI_HDR_QN ? 120 : requestedQn || 120, 16);
+    if (!data || fallback?.dash.video.some((item) => Number(item.id) === requestedQn && item.base_url)) data = fallback;
+  }
   const dash = data?.dash;
   if (!dash) {
-    return { error: dashError };
+    return { error: dashError, authRejected };
   }
   const labels = qnLabelsOf(data);
   const codecRank = (item) => (/avc1/i.test(String(item.codecs)) ? 0 : /hev1|hvc1/i.test(String(item.codecs)) ? 1 : 2);
@@ -278,6 +321,7 @@ async function buildBilibiliDash(parsed, cid, meta) {
       // 盲选最高档会导致初始化成功但解码黑屏，宁可选 AVC 的 1080P。
       const keys = [...byQn.keys()].filter((key) => key !== BILIBILI_HDR_QN);
       if (qn === BILIBILI_HDR_QN && !byQn.has(qn)) return { error: 'B 站未提供这个片源的 HDR 档位' };
+      if (qn && !byQn.has(qn)) return { error: 'B 站这次未返回所选画质，可以重新解析后再试' };
       let target = null;
       if (qn && byQn.get(qn)) {
         target = qn;
@@ -340,10 +384,10 @@ async function resolveBilibiliStream(parsed, qnKey) {
   }
 
   const wanted = String(qnKey || 'auto');
-  // MP4 回退仅改变当前播放方式，不能同时移除1080P/4K的DASH切换入口。
-  const dashResult = await buildBilibiliDash(parsed, cid, meta).catch(() => null);
-  const dash = dashResult?.byQn ? dashResult : null;
   const dashQn = wanted.match(/^d(\d+)$/)?.[1];
+  // MP4 回退仅改变当前播放方式，不能同时移除1080P/4K的DASH切换入口。
+  const dashResult = await buildBilibiliDash(parsed, cid, meta, Number(dashQn) || null).catch(() => null);
+  const dash = dashResult?.byQn ? dashResult : null;
   const dashOnly = wanted === 'd';
   const mp4Qn = wanted.match(/^[md](\d+)$/)?.[1] || (/^\d+$/.test(wanted) ? wanted : '80');
 
@@ -358,7 +402,7 @@ async function resolveBilibiliStream(parsed, qnKey) {
       return dashResult;
     }
     console.warn(`[bilibili] DASH 取链失败：${dashResult.error}`);
-    return { error: dashResult.error };
+    return { error: dashResult.error, qualities: dash.qualities };
   }
 
   let attempt = null;
@@ -376,9 +420,10 @@ async function resolveBilibiliStream(parsed, qnKey) {
 
   if (attempt?.streamUrl) {
     if (!dash) attempt.qualityNotice = `${dashResult?.error || '暂未取得高清分片列表'}；当前显示实际可用的 MP4 画质，可稍后重试或使用官方播放器。`;
-    return attempt;
+    return { ...attempt, authRejected: dashResult?.authRejected };
   }
-  return { error: attempt?.error || dashResult?.error || '无法获取 B 站播放地址' };
+  return { error: attempt?.error || dashResult?.error || '无法获取 B 站播放地址',
+    authRejected: dashResult?.authRejected, qualities: dash?.qualities };
 }
 
 router.get('/bilibili', async (req, res) => {
@@ -397,15 +442,17 @@ router.get('/bilibili', async (req, res) => {
     return res.json({ ...parsed, mode: 'embed', streamError: '未配置 B 站 Cookie，清晰度受限' });
   }
   const wanted = /^(m\d*|d\d*)$/.test(String(req.query.qn || '')) ? String(req.query.qn) : 'auto';
-  const cacheKey = `bilibili:${platformCookieVersion('bilibili')}:${parsed.bvid || `av${parsed.aid}`}:${parsed.page}:${wanted}`;
-  const cached = readStreamCache(cacheKey);
-  if (cached) return res.json({ ...parsed, mode: 'stream', ...cached });
+  const identity = `bilibili:${platformCookieVersion('bilibili')}:${parsed.bvid || `av${parsed.aid}`}:${parsed.page}`;
+  const cacheKey = `${identity}:${wanted}`;
+  const cached = req.query.refresh === '1' ? null : readStreamCache(cacheKey);
+  if (cached) return res.json({ ...parsed, mode: 'stream', ...mergeBilibiliQualities(identity, cached, false) });
   const stream = await resolveBilibiliStream(parsed, wanted);
+  const result = mergeBilibiliQualities(identity, stream, true);
   if (stream.streamUrl || stream.videoUrl) {
-    writeStreamCache(cacheKey, stream);
-    return res.json({ ...parsed, mode: 'stream', ...stream });
+    if (!stream.authRejected) writeStreamCache(cacheKey, stream);
+    return res.json({ ...parsed, mode: 'stream', ...result });
   }
-  res.json({ ...parsed, mode: 'embed', streamError: stream.error });
+  res.json({ ...parsed, mode: 'embed', streamError: stream.error, qualities: result.qualities, qualityNotice: result.qualityNotice });
 });
 
 let loginCheckCache = { at: 0, valid: null };
@@ -413,6 +460,7 @@ let loginCheckCache = { at: 0, valid: null };
 function updateBilibiliCookie(cookie) {
   setPlatformCookie('bilibili', cookie);
   loginCheckCache = { at: 0, valid: null };
+  bilibiliQualityCatalog.clear();
   for (const key of streamCache.keys()) {
     if (key.startsWith('bilibili:')) streamCache.delete(key);
   }

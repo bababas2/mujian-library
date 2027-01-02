@@ -65,6 +65,10 @@ export default function PlayerPage() {
   const [error, setError] = useState('');
   const [sourceId, setSourceId] = useState(searchParams.get('source') || '');
   const [subtitleId, setSubtitleId] = useState('');
+  const [subtitleSize, setSubtitleSize] = useState(() => {
+    const saved = Number(localStorage.getItem('screening.subtitleSize'));
+    return [0.8, 1, 1.25, 1.5].includes(saved) ? saved : 1;
+  });
   const [subtitleDialog, setSubtitleDialog] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [theater, setTheater] = useState(false);
@@ -83,6 +87,9 @@ export default function PlayerPage() {
   const [qualityKey, setQualityKey] = useState(null);
   const [netdiskFixedQuality, setNetdiskFixedQuality] = useState(null);
   const [dashFailure, setDashFailure] = useState('');
+  const [bilibiliCatalogue, setBilibiliCatalogue] = useState(null);
+  const [bilibiliAttempt, setBilibiliAttempt] = useState(0);
+  const refreshBilibiliRef = useRef(false);
   const [bilibiliMode, setBilibiliMode] = useState(() => localStorage.getItem('screening.bilibiliMode') || 'auto');
   const [netdiskMode, setNetdiskMode] = useState('transcode');
   const [embedNote, setEmbedNote] = useState('');
@@ -272,6 +279,7 @@ export default function PlayerPage() {
     setQualityKey(null);
     setNetdiskFixedQuality(null);
     setDashFailure('');
+    setBilibiliCatalogue(null);
     setManualMinutes('');
     setNetdisk(null);
     setNetdiskLoading(false);
@@ -338,8 +346,12 @@ export default function PlayerPage() {
           // m80=MP4 直链（≤1080P）；embed=官方内嵌播放器。手动选过的清晰度优先于方式。
           const qnParam = qualityKey ? String(qualityKey) : (bilibiliMode === 'dash' ? 'd' : bilibiliMode === 'mp4' ? 'm80' : '');
           const query = qnParam ? `&qn=${encodeURIComponent(qnParam)}` : '';
-          const result = await api(`/lookup/bilibili?url=${encodeURIComponent(source.url)}${query}`);
+          const refresh = refreshBilibiliRef.current ? '&refresh=1' : '';
+          refreshBilibiliRef.current = false;
+          const result = await api(`/lookup/bilibili?url=${encodeURIComponent(source.url)}${query}${refresh}`);
           if (cancelled) return;
+          setBilibiliCatalogue({ sourceId: source.id, qualities: result.qualities || [],
+            notice: result.qualityNotice || '', error: result.streamError || '' });
           if (result.supported === false) {
             setEmbedError('这个 B 站链接（番剧等）暂不支持站内播放，请前往原平台观看。');
             return;
@@ -374,6 +386,8 @@ export default function PlayerPage() {
             setPlayerError('');
             return;
           }
+          const current = playbackRef.current;
+          if (current?.source?.id === source.id && current.stream && !dashFailure) return;
           setStream(null);
           setEmbed({ kind: 'bilibili', src: result.embedUrl, canonicalUrl: result.canonicalUrl });
           setEmbedNote(result.streamError || '');
@@ -416,7 +430,7 @@ export default function PlayerPage() {
     }
     prepare();
     return () => { cancelled = true; };
-  }, [source, parsers, parserId, qualityKey, bilibiliMode, netdiskMode, netdiskQueryFid, netdiskAttempt, isNetdiskSource]);
+  }, [source, parsers, parserId, qualityKey, bilibiliMode, bilibiliAttempt, netdiskMode, netdiskQueryFid, netdiskAttempt, isNetdiskSource]);
 
   const reloadNetdisk = useCallback((refreshMode) => {
     const video = videoRef.current;
@@ -762,7 +776,23 @@ export default function PlayerPage() {
     resumedRef.current = false;
     lastSaved.current = 0;
     setDashFailure('');
+    if (source?.platform === 'bilibili') {
+      const candidate = bilibiliCatalogue?.qualities.find((item) => item.key === nextKey);
+      if (candidate?.needsRefresh || qualityKey === nextKey) {
+        refreshBilibiliRef.current = true;
+        setBilibiliAttempt((value) => value + 1);
+      }
+    }
     setQualityKey(isNetdiskSource && nextKey === 'auto' ? null : String(nextKey));
+  }
+
+  function refreshBilibiliPlayback() {
+    const video = videoRef.current;
+    if (video?.currentTime > 0) seekOnLoadRef.current = video.currentTime;
+    setPlayerError('');
+    setDashFailure('');
+    refreshBilibiliRef.current = true;
+    setBilibiliAttempt((value) => value + 1);
   }
 
   function changeBilibiliMode(nextMode) {
@@ -835,6 +865,25 @@ export default function PlayerPage() {
   if (loading) return <Spinner label="正在准备播放器…" />;
   if (error || !data) return <EmptyState title="无法播放这一集" description={error} action={<Link to="/" className="button button-secondary">返回首页</Link>} />;
 
+  const currentBilibiliCatalogue = source?.platform === 'bilibili' && bilibiliCatalogue?.sourceId === source.id
+    ? bilibiliCatalogue : null;
+  const qualityOptions = currentBilibiliCatalogue?.qualities ?? stream?.qualities ?? netdisk?.qualities ?? [];
+  const hasSiteSubtitles = Boolean(subtitle?.hasFile && ['srt', 'vtt', 'sup'].includes(subtitle.format)
+    && (stream || source?.platform === 'direct'));
+  const useSubtitleFullscreen = hasSiteSubtitles && document.fullscreenEnabled;
+  function toggleSubtitleFullscreen() {
+    const shell = videoShellRef.current;
+    if (!shell?.requestFullscreen) return;
+    const action = document.fullscreenElement === shell
+      ? document.exitFullscreen() : shell.requestFullscreen();
+    action.catch(() => toast('无法切换带字幕全屏，可尝试影院模式', 'error'));
+  }
+  function chooseSubtitleSize(event) {
+    const size = Number(event.target.value);
+    localStorage.setItem('screening.subtitleSize', String(size));
+    setSubtitleSize(size);
+  }
+
   return (
     <div className="player-page page-enter">
       <div className="player-topline">
@@ -850,13 +899,14 @@ export default function PlayerPage() {
       </header>
       <div className={`player-layout${theater && (stream || source?.platform === 'direct') ? ' player-layout-theater' : ''}`}>
         <div className="player-main">
-          <div className="video-shell" ref={videoShellRef}>
+          <div className="video-shell" ref={videoShellRef} style={{ '--subtitle-size': subtitleSize }}>
             {stream?.streamType === 'dash' ? (
               <DashPlayer
                 key={`${source.id}:${stream.currentKey}:${netdiskQueryFid || ''}`}
                 stream={stream}
                 videoRef={videoRef}
                 subtitle={subtitle}
+                controlsList={useSubtitleFullscreen ? 'nofullscreen' : undefined}
                 onLoadedMetadata={onLoadedMetadata}
                 onTimeUpdate={onTimeUpdate}
                 onPause={() => { rememberPosition(); saveProgress(true); }}
@@ -886,6 +936,7 @@ export default function PlayerPage() {
                 ref={videoRef}
                 src={stream ? (stream.hls ? undefined : stream.src) : source.url}
                 controls
+                controlsList={useSubtitleFullscreen ? 'nofullscreen' : undefined}
                 playsInline
                 onLoadedMetadata={onLoadedMetadata}
                 onLoadedData={() => {
@@ -946,8 +997,26 @@ export default function PlayerPage() {
               </div>
             )}
             {subtitle?.format === 'sup' && (stream || source?.platform === 'direct') && (
-              <PgsSubtitle subtitleId={subtitle.id} videoRef={videoRef}
+              <PgsSubtitle subtitleId={subtitle.id} videoRef={videoRef} size={subtitleSize}
                 videoKey={`${source.id}:${stream?.videoUrl || stream?.src || source.url}:${netdiskQueryFid}`} />
+            )}
+            {hasSiteSubtitles && (
+              <div className="video-subtitle-controls">
+                <label>字幕大小
+                  <select value={subtitleSize} onChange={chooseSubtitleSize}>
+                    <option value={0.8}>小</option>
+                    <option value={1}>标准</option>
+                    <option value={1.25}>大</option>
+                    <option value={1.5}>特大</option>
+                  </select>
+                </label>
+                {useSubtitleFullscreen && (
+                  <button type="button" className="button button-glass button-small" onClick={toggleSubtitleFullscreen}>
+                    <span className="enter-subtitle-fullscreen">带字幕全屏</span>
+                    <span className="exit-subtitle-fullscreen">退出全屏</span>
+                  </button>
+                )}
+              </div>
             )}
             {stream && netdiskRecoveryNote && <p className="video-recovery-note" role="status">{netdiskRecoveryNote}</p>}
             {playerError && <div className="player-error"><Unlink2 size={18} /><p>{playerError}</p><a href={source.url} target="_blank" rel="noreferrer" className="button button-secondary button-small">外部打开</a><button className="icon-button subtle" onClick={() => setPlayerError('')}>×</button></div>}
@@ -1003,12 +1072,13 @@ export default function PlayerPage() {
           <div className="player-controls-panel">
             <label><span>片源</span><select value={sourceId} onChange={(e) => changeSource(e.target.value)}>{data.sources.map((item, index) => <option key={item.id} value={item.id}>{PLATFORM_LABELS[item.platform]} · {item.quality || item.groupName || `来源 ${index + 1}`}</option>)}</select></label>
             <label><span>字幕</span><select value={subtitleId} onChange={(e) => setSubtitleId(e.target.value)} disabled={!playableSubtitles.length}><option value="">不加载字幕</option>{playableSubtitles.map((item) => <option key={item.id} value={item.id}>{item.groupName || item.fileName || '字幕'}{item.variant === 'traditional' ? ' · 繁体' : item.variant === 'simplified' ? ' · 简体' : ''} · {item.format.toUpperCase()}</option>)}</select></label>
-            {(stream?.qualities.length > 0 || (isNetdiskSource && netdisk?.qualities.length > 0)) && (
-              <label><span>{isNetdiskSource && netdiskFixedQuality ? '清晰度 · 固定' : '清晰度'}</span><select value={isNetdiskSource ? netdiskFixedQuality || 'auto' : String(stream.currentKey)} disabled={isNetdiskSource && netdiskLoading} onChange={(e) => changeQuality(e.target.value)}>
+            {qualityOptions.length > 0 && (source?.platform !== 'bilibili' || bilibiliMode !== 'embed') && (
+              <label><span>{isNetdiskSource && netdiskFixedQuality ? '清晰度 · 固定' : '清晰度'}</span><select value={isNetdiskSource ? netdiskFixedQuality || 'auto' : qualityOptions.some((item) => item.key === stream?.currentKey) ? stream.currentKey : ''} disabled={isNetdiskSource && netdiskLoading} onChange={(e) => changeQuality(e.target.value)}>
                 {isNetdiskSource && <option value="auto">自动{!netdiskFixedQuality ? ` · ${(stream?.qualities || netdisk?.qualities || []).find((item) => item.key === (stream?.currentKey || netdisk?.currentKey))?.label || ''}` : ''}</option>}
-                {(stream?.qualities || netdisk?.qualities || []).map((item) => {
+                {!isNetdiskSource && <option value="" disabled>选择清晰度</option>}
+                {qualityOptions.map((item) => {
                 const unsupported = item.videoCodecs && !mediaTypeSupported(`video/mp4; codecs="${item.videoCodecs}"`);
-                return <option key={item.key} value={item.key} disabled={Boolean(unsupported)}>{item.label}{unsupported ? ' · 浏览器不支持' : ''}</option>;
+                return <option key={item.key} value={item.key} disabled={Boolean(unsupported)}>{item.label}{unsupported ? ' · 浏览器不支持' : item.needsRefresh ? ' · 可重试' : ''}</option>;
               })}</select></label>
             )}
             {source?.platform === 'bilibili' && (
@@ -1022,6 +1092,9 @@ export default function PlayerPage() {
             <label><span>倍速</span><select value={speed} onChange={(e) => changeSpeed(e.target.value)} disabled={source?.platform !== 'direct' && !stream}><option value="0.75">0.75×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
             {source && <a href={source.url} target="_blank" rel="noreferrer" className="button button-ghost"><ExternalLink size={16} />外部打开</a>}
             <div className="player-subtitle-actions">
+              {source?.platform === 'bilibili' && bilibiliMode !== 'embed' && (
+                <button type="button" className="button button-secondary button-small" onClick={refreshBilibiliPlayback}>重新解析 B 站</button>
+              )}
               {isNetdiskSource && (
                 <button type="button" className="button button-secondary button-small" onClick={refreshNetdiskPlayback} disabled={netdiskLoading}>
                   {netdiskLoading ? '正在解析网盘…' : '重新解析网盘'}
@@ -1067,12 +1140,6 @@ export default function PlayerPage() {
             </form>
           )}
 
-          {subtitle?.format === 'sup' && (stream || source?.platform === 'direct') && videoShellRef.current?.requestFullscreen && (
-            <button className="button button-secondary button-small subtitle-fullscreen" type="button"
-              onClick={() => videoShellRef.current?.requestFullscreen().catch((err) => toast(err.message, 'error'))}>
-              带字幕全屏
-            </button>
-          )}
           {subtitle && <p className="subtitle-support-note"><Captions size={15} />正在使用 {subtitle.groupName || subtitle.fileName || '未标注字幕组'} 的 {subtitle.format.toUpperCase()} 字幕。若时间轴不同，请在详情页切换适用版本；ASS 特效字幕请下载后使用本地播放器。</p>}
           {source && source.platform !== 'direct' && !stream && mode === 'embed' && embed && (
             <p className="subtitle-support-note">
@@ -1088,8 +1155,8 @@ export default function PlayerPage() {
           {source?.platform === 'bilibili' && dashFailure && (
             <p className="subtitle-support-note">DASH 播放失败：{dashFailure}{stream?.streamType === 'mp4' ? '。已切换到 MP4 直链。' : embed ? '。已切换到官方内嵌播放器。' : ''}</p>
           )}
-          {source?.platform === 'bilibili' && stream?.qualityNotice && (
-            <p className="subtitle-support-note" role="status">{stream.qualityNotice}</p>
+          {currentBilibiliCatalogue && (currentBilibiliCatalogue.error || currentBilibiliCatalogue.notice) && (
+            <p className="subtitle-support-note" role="status">{[currentBilibiliCatalogue.error, currentBilibiliCatalogue.notice].filter(Boolean).join('。')}</p>
           )}
           {subtitleDialog && (
             <QuarkSubtitleDialog key={episodeId} episodeId={episodeId}

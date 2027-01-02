@@ -377,7 +377,7 @@ function createDashEngine({ video, videoUrl, audioUrl, videoCodecs, audioCodecs,
  * B 站 DASH 播放器：1080P+/4K 的音视频分离流需要 MediaSource 合流。
  * 对外暴露与普通 <video> 相同的事件接口，videoRef 指向内部 video 元素以便复用进度/倍速逻辑。
  */
-export default function DashPlayer({ stream, videoRef, subtitle, onLoadedMetadata, onTimeUpdate, onPause, onEnded, onError }) {
+export default function DashPlayer({ stream, videoRef, subtitle, controlsList, onLoadedMetadata, onTimeUpdate, onPause, onEnded, onError }) {
   const engineRef = useRef(null);
 
   useEffect(() => {
@@ -416,7 +416,7 @@ export default function DashPlayer({ stream, videoRef, subtitle, onLoadedMetadat
   }, [stream?.videoUrl, stream?.audioUrl]);
 
   return (
-    <video ref={videoRef} controls playsInline
+    <video ref={videoRef} controls controlsList={controlsList} playsInline
       onLoadedMetadata={onLoadedMetadata}
       onTimeUpdate={onTimeUpdate}
       onPause={onPause}

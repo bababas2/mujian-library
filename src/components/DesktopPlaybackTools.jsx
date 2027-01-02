@@ -10,17 +10,22 @@ function bufferedAhead(video) {
   return 0;
 }
 
-function toggleFullscreen(shell) {
-  if (!shell?.requestFullscreen) return;
-  const action = document.fullscreenElement === shell
+async function toggleFullscreen(shell, onError) {
+  try {
+    if (!shell?.requestFullscreen) throw new Error('全屏不可用');
+    await (document.fullscreenElement
     ? document.exitFullscreen()
-    : shell.requestFullscreen();
-  action.catch(() => {});
+    : shell.requestFullscreen());
+    onError('');
+  } catch {
+    onError('无法进入或退出视频全屏。可以使用影院模式，或在 Windows 应用中按 F11。');
+  }
 }
 
 export default function DesktopPlaybackTools({ videoRef, shellRef, theater, onToggleTheater, hdr, isNetdisk }) {
   const [condition, setCondition] = useState(null);
   const [standardDisplay, setStandardDisplay] = useState(false);
+  const [fullscreenError, setFullscreenError] = useState('');
 
   useEffect(() => {
     const dynamicRange = window.matchMedia('(dynamic-range: standard)');
@@ -107,7 +112,7 @@ export default function DesktopPlaybackTools({ videoRef, shellRef, theater, onTo
       } else if (key === 'm') {
         video.muted = !video.muted;
       } else if (key === 'f') {
-        toggleFullscreen(shellRef.current);
+        toggleFullscreen(shellRef.current, setFullscreenError);
       }
     }
 
@@ -144,11 +149,12 @@ export default function DesktopPlaybackTools({ videoRef, shellRef, theater, onTo
           onClick={onToggleTheater}>{theater ? '退出影院模式' : '影院模式'}</button>
         {document.fullscreenEnabled && (
           <button type="button" className="button button-ghost button-small"
-            onClick={() => toggleFullscreen(shellRef.current)}>全屏</button>
+            onClick={() => toggleFullscreen(shellRef.current, setFullscreenError)}>全屏</button>
         )}
         <details><summary>快捷键</summary><p>空格 / K 播放暂停 · ← / → 快退快进 · M 静音 · F 全屏</p></details>
       </div>
       {advice && <p className="desktop-playback-advice" role="status">{advice}</p>}
+      {fullscreenError && <p className="desktop-playback-advice" role="alert">{fullscreenError}</p>}
     </div>
   );
 }
